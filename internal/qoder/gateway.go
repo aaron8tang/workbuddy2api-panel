@@ -4,7 +4,6 @@
 package qoder
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/linguo2625469/workbuddy2api-panel/internal/batchgate"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/cosy"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/reqlog"
 )
@@ -32,6 +32,20 @@ type Config struct {
 	ErrThreshold int
 	ErrCooldown  time.Duration
 	DefaultModel string
+
+	// UmidPath 官方设备身份组件路径（国际版签到风控）；空 = 自动探测。
+	UmidPath string
+	// UmidEnv runtime-info 的 env 参数：3=桌面客户端，4=CLI。
+	UmidEnv int
+	// UmidAgentURL 宿主机 UMID 代理（cmd/umidagent）地址，容器内按需签发/刷新身份。
+	// 空 = 只用 umid_path 下的文件（旧行为）。
+	UmidAgentURL string
+	// UmidAgentToken 代理鉴权 token（与 umidagent -token 一致；空 = 不鉴权）。
+	UmidAgentToken string
+	// ClientVersion 风控头 Cosy-Version（空 = OAuth.ClientVersion）。
+	ClientVersion string
+	// KeepaliveStateFile 保活按天记账文件（空 = 仅进程内记账）。
+	KeepaliveStateFile string
 }
 
 // Gateway Qoder 渠道门面。
@@ -44,6 +58,16 @@ type Gateway struct {
 	mu             sync.Mutex
 	dynamicModels  []modelEntry
 	dynamicFetched time.Time
+
+	// checkin 渠道级批量互斥：签到与保活共用（同渠道任意时刻只允许一个批量
+	// 任务打上游），面板手动端点与 scheduler 定时钩子可能同时触发，忙时
+	// TryAcquire 失败返回（2026-10-23 事故整改第二阶段）。
+	// 2026-10-26 换 batchgate：拒绝日志/面板提示带「正在执行「…」」。
+	checkin batchgate.Gate
+
+	// keepaliveMu / keepaliveStates 保活按天幂等记账（持久化到 KeepaliveStateFile）。
+	keepaliveMu     sync.Mutex
+	keepaliveStates map[string]keepaliveDayState
 }
 
 // New 构建网关并加载 AuthDir 凭证入池。
@@ -64,12 +88,13 @@ func New(cfg Config) *Gateway {
 		cfg.ErrCooldown = 5 * time.Minute
 	}
 	if cfg.DefaultModel == "" {
-		cfg.DefaultModel = "Qwen3.7-Max"
+		cfg.DefaultModel = "Qwen3.8-Max"
 	}
 	if cfg.Upstream == nil {
 		cfg.Upstream = NewClient()
 	}
 	g := &Gateway{cfg: cfg, logins: map[string]*LoginTransaction{}}
+	g.keepaliveLoad()
 	g.ReloadAccounts()
 	return g
 }
@@ -132,17 +157,23 @@ func (g *Gateway) HasAccounts() bool { return len(g.cfg.Pool.List()) > 0 }
 // defaultModelKey 无 model 参数时的上游 key（qoder2api PREFERRED_DEFAULT_KEY）。
 const defaultModelKey = "qmodel_latest"
 
-// staticModels 动态目录不可得时的静态兜底（catalog-v5 chat 场景，无 auto）。
+// staticModels 动态目录不可得时的静态兜底。2026-11-04 按本机 0.5.3 客户端实测
+// 目录（/algo/api/v2/model/list chat 场景）刷新；CLI 面族键由 CLIModelKey 归并。
 var staticModels = []modelEntry{
-	{Key: "qmodel_preview", DisplayName: "Qwen3.8-Max-Preview", IsVL: true, IsReasoning: true},
-	{Key: "qmodel_latest", DisplayName: "Qwen3.7-Max", IsVL: true, IsReasoning: true},
-	{Key: "qmodel", DisplayName: "Qwen3.7-Plus", IsVL: true, IsReasoning: true},
-	{Key: "q36fmodel", DisplayName: "Qwen3.6-Flash", IsVL: true},
+	{Key: "ultimate", DisplayName: "Ultimate", IsVL: true, IsReasoning: true},
+	{Key: "fast", DisplayName: "Fast", IsVL: true},
+	{Key: "efficient", DisplayName: "Efficient", IsVL: true},
+	{Key: "smodel", DisplayName: "Sonus", IsVL: true, IsReasoning: true},
+	{Key: "cmodel", DisplayName: "Cantus", IsVL: true, IsReasoning: true},
+	{Key: "qmodel_38max", DisplayName: "Qwen3.8-Max", IsVL: true, IsReasoning: true},
+	{Key: "qfmodel", DisplayName: "Qwen3.8-Flash", IsVL: true, IsReasoning: true},
+	{Key: "kmodel_latest", DisplayName: "Kimi-K3.1-Pro", IsVL: true},
+	{Key: "kmodel", DisplayName: "Kimi-K2.8-Preview", IsVL: true},
+	{Key: "gmodel", DisplayName: "GLM-5.3", IsVL: true, IsReasoning: true},
+	{Key: "gfmodel", DisplayName: "GLM-5.3-Flash", IsVL: true, IsReasoning: true},
 	{Key: "dmodel", DisplayName: "DeepSeek-V4-Pro", IsVL: true, IsReasoning: true},
-	{Key: "dfmodel", DisplayName: "DeepSeek-V4-Flash", IsVL: true},
-	{Key: "gm51model", DisplayName: "GLM-5.2", IsVL: true, IsReasoning: true},
-	{Key: "kmodel", DisplayName: "Kimi-K2.7-Code", IsVL: true},
-	{Key: "mmodel", DisplayName: "MiniMax-M2.7"},
+	{Key: "dfmodel", DisplayName: "DeepSeek-Flash", IsVL: true, IsReasoning: true},
+	{Key: "mmodel", DisplayName: "MiniMax-M3.1-Flash", IsVL: true, IsReasoning: true},
 }
 
 func (g *Gateway) fetchDynamic() []modelEntry {
@@ -151,6 +182,11 @@ func (g *Gateway) fetchDynamic() []modelEntry {
 		out := g.dynamicModels
 		g.mu.Unlock()
 		return out
+	}
+	if g.dynamicModels == nil && !g.dynamicFetched.IsZero() && time.Since(g.dynamicFetched) < 5*time.Minute {
+		// 上次拉取失败：5 分钟内不再重试，避免每次对话都吃 15s 探测超时。
+		g.mu.Unlock()
+		return nil
 	}
 	g.mu.Unlock()
 
@@ -220,6 +256,9 @@ func (g *Gateway) ModelEntries() []map[string]any {
 		}
 		if m.IsVL {
 			e["vision"] = true
+		}
+		if len(m.Tags) > 0 {
+			e["tags"] = m.Tags
 		}
 		out = append(out, e)
 	}
@@ -382,46 +421,17 @@ func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request, bareMo
 			ReasoningEffort:   effort,
 			Model:             entry,
 		}
-		rc, err := g.cfg.Upstream.ChatForward(r.Context(), acct, cr, opts)
+		rc, err := g.cfg.Upstream.ChatForwardCLI(r.Context(), cr, opts)
 		if err != nil {
 			lastErr = err
+			if errors.Is(err, ErrInvalidModel) {
+				writeOpenAIError(w, http.StatusBadRequest, "invalid_model", err.Error())
+				return
+			}
 			g.noteChatError(acct.UID, err)
 			continue
 		}
-		turnStarted := time.Now()
-		// finishReport 一跳成功消费后上报 ask/finish（fire-and-forget，失败无害：
-		// 服务端 TTL 兜底释放 lease）。排队协议闭环的一部分。
-		finishReport := func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			if ferr := g.cfg.Upstream.FinishRequest(ctx, acct, cr, opts, time.Since(turnStarted).Nanoseconds()); ferr != nil {
-				log.Printf("qoder_chat uid=%s model=%s: queue finish: %v (server TTL will release the lease)", acct.UID, entry.Key, ferr)
-			}
-		}
-
-		scan := &markerScanner{src: rc}
 		if req.Stream {
-			// 首包门（同 qoderwork）：第一个内容帧之前不写响应头。上游把容量/路由
-			// 类拒绝放在 200 的流内错误帧里，门内命中即冷却换号——否则只能把 200
-			// 连同错误帧透传，白白扔掉换号机会。
-			verdict, pre, rest, ie, herr := cosy.PrefetchNestedSSE(scan)
-			if verdict != cosy.HeadAnswered {
-				scan.Close()
-				if herr != nil {
-					lastErr = herr
-					g.noteChatError(acct.UID, herr)
-					continue
-				}
-				if ie != nil {
-					lastErr = ie
-					g.noteChatError(acct.UID, ie)
-					reportInStreamOutcome(onOutcome, acct.UID, acct.Nickname, ie)
-					continue
-				}
-				lastErr = fmt.Errorf("upstream stream ended with no content")
-				g.noteChatError(acct.UID, lastErr)
-				continue
-			}
 			writeSSEHeaders(w)
 			fl, _ := w.(http.Flusher)
 			flush := func() {
@@ -429,43 +439,25 @@ func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request, bareMo
 					fl.Flush()
 				}
 			}
-			serr := cosy.StreamAsOpenAIPrefixed(w, pre, rest, entry.DisplayName, flush)
-			scan.Close()
+			serr := StreamCLI(w, rc, flush)
+			rc.Close()
 			if serr != nil {
-				if scan.Hit() {
-					// 200 SSE 内裹业务 403（订阅缺失）——冷却而非禁用
-					log.Printf("qoder_chat uid=%s model=%s: in-stream entitlement refusal", acct.UID, entry.Key)
-					g.cfg.Pool.Cooldown(acct.UID, cosy.CoolSoft, g.cfg.SoftCooldown, "no entitlement (in-stream)")
-					reportOutcome(onOutcome, acct.UID, acct.Nickname, reqlog.OutcomeStreamError, http.StatusForbidden)
-					return
-				}
 				log.Printf("qoder_chat uid=%s model=%s: stream error: %v", acct.UID, entry.Key, serr)
 				g.noteChatError(acct.UID, serr)
-				reportInStreamOutcome(onOutcome, acct.UID, acct.Nickname, serr)
-			} else if scan.Hit() {
-				// 200 SSE 内裹业务 403（订阅缺失）——冷却而非禁用
-				log.Printf("qoder_chat uid=%s model=%s: in-stream entitlement refusal", acct.UID, entry.Key)
-				g.cfg.Pool.Cooldown(acct.UID, cosy.CoolSoft, g.cfg.SoftCooldown, "no entitlement (in-stream)")
+				reportOutcome(onOutcome, acct.UID, acct.Nickname, reqlog.OutcomeStreamError, http.StatusBadGateway)
 			} else {
 				g.cfg.Pool.NoteSuccess(acct.UID)
-				go finishReport()
 			}
 			return
 		}
-		resp, aerr := cosy.AggregateNested(scan, entry.DisplayName)
-		scan.Close()
+		resp, aerr := AggregateCLI(rc, entry.DisplayName)
+		rc.Close()
 		if aerr != nil {
-			if scan.Hit() {
-				g.cfg.Pool.Cooldown(acct.UID, cosy.CoolSoft, g.cfg.SoftCooldown, "no entitlement (in-stream)")
-				lastErr = ErrNoEntitlement
-				continue
-			}
 			log.Printf("qoder_chat uid=%s model=%s: aggregate error: %v", acct.UID, entry.Key, aerr)
 			g.noteChatError(acct.UID, aerr)
 			lastErr = aerr
 			continue
 		}
-		go finishReport()
 		g.cfg.Pool.NoteSuccess(acct.UID)
 		writeJSON(w, http.StatusOK, resp)
 		return
@@ -556,7 +548,7 @@ func (g *Gateway) noteChatError(uid string, err error) {
 }
 
 // markerScanner 流式读穿透扫描器：捕获 200 SSE 内包裹的业务错误标记
-//（订阅缺失/日额度），供流结束后处置账号。
+// （订阅缺失/日额度），供流结束后处置账号。
 type markerScanner struct {
 	src        io.ReadCloser
 	hitPricing bool
@@ -595,6 +587,13 @@ type AccountSummary struct {
 	Email        string   `json:"email,omitempty"`
 	OrgID        string   `json:"org_id,omitempty"`
 	OrgTags      []string `json:"org_tags,omitempty"`
+
+	BalanceKnown   bool    `json:"balance_known"`
+	BalanceAt      int64   `json:"balance_at,omitempty"`
+	BalanceRemain  float64 `json:"balance_remain,omitempty"`
+	LastCheckinAt  int64   `json:"last_checkin_at,omitempty"`
+	LastCheckinMsg string  `json:"last_checkin_msg,omitempty"`
+	RiskNote       string  `json:"risk_note,omitempty"`
 }
 
 func (g *Gateway) accountSummaries() []AccountSummary {
@@ -615,6 +614,17 @@ func (g *Gateway) accountSummaries() []AccountSummary {
 				s.Email = cr.Email
 				s.OrgID = cr.OrgID
 				s.OrgTags = cr.OrgTags
+				if !cr.LastCheckinAt.IsZero() {
+					s.LastCheckinAt = cr.LastCheckinAt.Unix()
+				}
+				s.LastCheckinMsg = cr.LastCheckinMsg
+				if cr.Balance != nil && cr.Balance.Known {
+					s.BalanceKnown = true
+					s.BalanceRemain = cr.Balance.Credit
+					if !cr.BalanceAt.IsZero() {
+						s.BalanceAt = cr.BalanceAt.Unix()
+					}
+				}
 				cr.mu.Unlock()
 			}
 		}

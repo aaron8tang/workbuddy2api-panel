@@ -5,7 +5,10 @@
 // 协议证据来源：本地千问办公客户端（qoderclicn 1.1.59）抓包实测——
 // product=cli / clienttype=5 / scene=assistant / clientip=machineid /
 // machinetoken=machineid / 运行时字段跨请求复用（Authorization info 恒定）。
-// JWT 刷新走 CN CLI 复用的开放接口 openapi.qoder.com.cn/api/v1/deviceToken/refresh。
+// 签发体系（2026-11-02 实测）：gateway.qwenwork.cn 独立签发 dt/drt（设备流
+// authBase=openApiBase=gateway 域），refresh 与全部控制面（userinfo/plan/quota/
+// account-context）都在 gateway 域；openapi.qoder.com.cn 是 QoderCN 体系，两域
+// token 互不认（gateway dt 打 openapi 401，反之亦然）。
 package qwenwork
 
 import (
@@ -13,6 +16,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -25,6 +30,10 @@ import (
 
 // RefreshLead 刷新提前量。
 const RefreshLead = 30 * time.Minute
+
+// refreshBackoff refresh 被拒（401/403）后的退避窗口：窗口内不再打 refresh 端点，
+// 直接沿用现有 dt（COSY 签名请求实测不校验 exp），避免每请求一次无效 RTT + 刷屏日志。
+const refreshBackoff = 6 * time.Hour
 
 // AuthInvalidError 凭证已失效（refresh 被拒）——需重新从桌面端导入。
 type AuthInvalidError struct{ Msg string }
@@ -57,6 +66,12 @@ type Cred struct {
 	// 派生运行时字段（等价 cosy.Session 的 CosyKey/Info），抓包实测跨请求复用。
 	RuntimeKey  string
 	RuntimeInfo string
+
+	// refresh 退避：dt 过期后 refresh 端点恒 401（真实刷新端点未找到），
+	// 每请求都去打既浪费 RTT 又刷屏日志。被拒后进退避窗口，窗口内直接沿用
+	// 现有 dt（COSY 签名请求不校验 exp），且只记一条日志。
+	refreshBlockedUntil time.Time
+	refreshWarnLogged   bool
 
 	mu sync.Mutex
 }
@@ -113,6 +128,47 @@ func (c *Cred) InvalidateRuntime() {
 // fingerprint 账号机器指纹（machinetoken=machineid，与抓包一致）。
 func (c *Cred) fingerprint() cosy.Fingerprint {
 	return cosy.Fingerprint{MachineID: c.MachineID, MachineToken: c.MachineID, MachineType: "5"}
+}
+
+// FingerprintOf 包外可见的指纹构造（诊断探针用）。
+func FingerprintOf(c *Cred) cosy.Fingerprint { return c.fingerprint() }
+
+// RawModelsProbe 原样拉模型目录（诊断探针用）：错误时返回 HTTP 状态+body 全文。
+func (c *Client) RawModelsProbe(acct *cosy.Account, cr *Cred) string {
+	if cr.Token == "" {
+		return "no dt"
+	}
+	rawURL := c.Base + cosy.ModelsPath
+	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	if err != nil {
+		return err.Error()
+	}
+	sess, err := cosy.NewSessionFromRuntime(acct.Fingerprint, cr.identity(), cr.RuntimeKey, cr.RuntimeInfo)
+	if err != nil {
+		// runtime 字段为空时先派生
+		key, info, derr := cr.EnsureRuntime()
+		if derr != nil {
+			return "runtime: " + derr.Error()
+		}
+		sess, err = cosy.NewSessionFromRuntime(acct.Fingerprint, cr.identity(), key, info)
+		if err != nil {
+			return "session: " + err.Error()
+		}
+	}
+	if err := sess.ApplyHeaders(req, c.profile(), cosy.HeaderParams{
+		RawURL: rawURL,
+		UID:    acct.UID,
+		Accept: "application/json",
+	}); err != nil {
+		return "headers: " + err.Error()
+	}
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return err.Error()
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+	return fmt.Sprintf("HTTP %d: %s", resp.StatusCode, string(raw))
 }
 
 // completeFingerprint 无 MachineID 的导入凭证补齐。
@@ -280,11 +336,19 @@ func (c *Cred) Save(dir string) error {
 	return os.WriteFile(c.FilePath(dir), raw, 0o600)
 }
 
-// EnsureDT 保证 JWT 可用（余量 > RefreshLead 直接用；否则 deviceToken/refresh）。
-// openapiBase = CN CLI 复用的开放接口底座（openapi.qoder.com.cn）。
-func (c *Cred) EnsureDT(openapiBase string) error {
+// EnsureDT 保证 dt 可用（余量 > RefreshLead 直接用；否则 deviceToken/refresh）。
+// base = gateway.qwenwork.cn——千问办公的独立签发体系（2026-11-02 实测：
+// openapi.qoder.com.cn 签发的 dt/drt 在 gateway 域 401，反之 gateway 签发的
+// 打 openapi 域也是 401；客户端日志 authBase=openApiBase=gateway.qwenwork.cn）。
+func (c *Cred) EnsureDT(base string) error {
 	c.mu.Lock()
-	if c.AccessValid(time.Now()) {
+	now := time.Now()
+	if c.AccessValid(now) {
+		c.mu.Unlock()
+		return nil
+	}
+	// 退避窗口内：refresh 端点已知拒绝，直接沿用现有 dt，不再发无效请求。
+	if now.Before(c.refreshBlockedUntil) && strings.TrimSpace(c.Token) != "" {
 		c.mu.Unlock()
 		return nil
 	}
@@ -295,7 +359,7 @@ func (c *Cred) EnsureDT(openapiBase string) error {
 	}
 	body, _ := json.Marshal(map[string]string{"refresh_token": drt})
 	client := &http.Client{Timeout: 30 * time.Second}
-	req, err := http.NewRequest(http.MethodPost, openapiBase+"/api/v1/deviceToken/refresh", bytes.NewReader(body))
+	req, err := http.NewRequest(http.MethodPost, base+"/api/v1/deviceToken/refresh", bytes.NewReader(body))
 	if err != nil {
 		c.mu.Unlock()
 		return err
@@ -309,6 +373,22 @@ func (c *Cred) EnsureDT(openapiBase string) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == 401 || resp.StatusCode == 403 {
+		// 容错（2026-11-02 实测）：COSY 签名请求（chat/模型目录）不校验 dt 过期，
+		// 只有 Bearer 控制面（quota/userinfo）需要有效 dt。真实刷新端点未找到
+		//（ory_rt_ 打 deviceToken/refresh 恒 401），故 refresh 被拒时不再判死——
+		// token 非空就"尽力继续"，避免账号被 disable 进死循环；同时进退避窗口，
+		// 窗口内不再重试、日志只记一条。
+		if strings.TrimSpace(c.Token) != "" {
+			c.refreshBlockedUntil = time.Now().Add(refreshBackoff)
+			warn := !c.refreshWarnLogged
+			c.refreshWarnLogged = true
+			c.mu.Unlock()
+			if warn {
+				log.Printf("[qwenwork] EnsureDT %s: refresh http %d 被拒，沿用现有 dt 继续（COSY 不校验 exp）；%v 内不再重试",
+					c.UID, resp.StatusCode, refreshBackoff)
+			}
+			return nil
+		}
 		c.mu.Unlock()
 		return &AuthInvalidError{Msg: fmt.Sprintf("deviceToken refresh http %d", resp.StatusCode)}
 	}
@@ -345,6 +425,8 @@ func (c *Cred) EnsureDT(openapiBase string) error {
 		c.ExpiresAt = t
 	}
 	c.RuntimeKey, c.RuntimeInfo = "", "" // 重派生
+	c.refreshBlockedUntil = time.Time{}   // refresh 恢复可用：清退避窗口
+	c.refreshWarnLogged = false
 	c.mu.Unlock()
 	return nil
 }

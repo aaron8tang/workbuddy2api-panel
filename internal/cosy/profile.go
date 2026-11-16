@@ -55,6 +55,16 @@ func (p Profile) WithCosyVersion(v string) Profile {
 	return p
 }
 
+// WithUserAgent 返回替换对话出站 User-Agent 后的副本（v 空 = 保持渠道默认）。
+// 只覆盖对话链 UA；ControlUA（qoder 的 qoder/1.0.45 等品牌控制面 UA）保持渠道默认——
+// 渠道控制面对 UA 有自己的期望，全局换 UA 时对话链才是指纹主体。
+func (p Profile) WithUserAgent(v string) Profile {
+	if v != "" {
+		p.UserAgent = v
+	}
+	return p
+}
+
 // MachineTypeOr 返回 Cosy-MachineType：Profile 显式指定则用它，
 // 否则回落到账号机器指纹（QoderWork 侧为 uuid 去横线前 18 位）。
 func (p Profile) MachineTypeOr(fallback string) string {
@@ -80,9 +90,13 @@ func HeaderOrDefault(v, def string) string {
 	return v
 }
 
-// ProfileQoderWork 返回 QoderWork(qoder.com.cn) 侧的变体。
+// ProfileQoderCN 返回 QoderCN（qoder.com.cn，Qoder 中国区桌面端 "QoderWork"，
+// 2026-11-01 渠道名对齐官方品牌由 qoderwork 更名 qodercn）侧的变体。
+// Profile.Name 是出站会话标识（历史签名缓存/调试日志见过 qoderwork 值），
+// 保持 "qoderwork" 不变——上游只认协议字段（BusinessProduct=qoder_work），
+// 渠道改名是网关侧命名，改这里反而会造成跨重启会话标识漂移。
 // 来源：thirdparty/qoderwork/qoderwork2api-main/internal/upstream/cosy.go
-func ProfileQoderWork() Profile {
+func ProfileQoderCN() Profile {
 	return Profile{
 		Name:            "qoderwork",
 		GatewayBase:     "https://gateway.qoder.com.cn",
@@ -135,20 +149,23 @@ func ProfileQoder() Profile {
 }
 
 // ProfileQwenWork 返回千问办公(gateway.qwenwork.cn) 侧的变体。
-// 来源：本地千问办公客户端（qoderclicn 1.1.59）抓包实测：
-// product=cli / clienttype=5 / scene=assistant / UA=undici / clientip=machineid，
-// chat 请求另带 cosy-machinehostname；运行时字段随凭证持久复用。
+// 2026-11-02 修正：从客户端 asar 拿到真实 COSY 元数据 QODERWORK_CLIENT_METADATA
+// = {client_type:"6", business_product:"qoder_work", business_type:"agent",
+// scene:"qwork"}，cosyVersion=客户端包版本（观测 1.3.2）。旧值
+// (client_type=5/product=cli/scene=assistant/CosyVersion=1.1.59) 来自更早
+// qoderclicn 抓包，现上游按新元数据路由——旧值发 chat 回 503 Model catalog
+// unavailable（嵌 11101 参数校验错）。
 func ProfileQwenWork() Profile {
 	return Profile{
 		Name:            "qwenwork",
 		GatewayBase:     "https://gateway.qwenwork.cn",
-		OpenAPIBase:     "https://openapi.qoder.com.cn", // CN CLI 复用 qoder CN 开放接口（deviceToken/refresh）
-		ClientType:      "5",
-		CosyVersion:     "1.1.59",
+		OpenAPIBase:     "https://gateway.qwenwork.cn", // 同一签发体系（deviceToken/refresh 也在 gateway 域）
+		ClientType:      "6",
+		CosyVersion:     "1.3.2",
 		DataPolicy:      "disagree",
-		BusinessProduct: "cli",
+		BusinessProduct: "qoder_work",
 		BusinessType:    "agent",
-		Scene:           "assistant",
+		Scene:           "qwork",
 		MachineType:     "5",
 		MachineOS:       "x86_64_win32",
 		LoginVersion:    "v2",

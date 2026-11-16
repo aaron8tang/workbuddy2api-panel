@@ -1,4 +1,4 @@
-package server
+﻿package server
 
 import "testing"
 
@@ -12,10 +12,10 @@ func TestResolveModelPrefixes(t *testing.T) {
 		{"global:gpt-x", "global", "gpt-x"},
 		{"trae:glm-5.2", "trae", "glm-5.2"},
 		{"qoder:Qwen3.7-Max", "qoder", "Qwen3.7-Max"},
-		{"qoderwork:qwen3.7-max", "qoderwork", "qwen3.7-max"},
+		{"qodercn:qwen3.7-max", "qodercn", "qwen3.7-max"},
 		{"qwenwork:flash", "qwenwork", "flash"},
 		// 组裁决 "模型|档位" 语法在 bare 中原样保留（由渠道网关拆分）
-		{"qoderwork:qwen3.7-max|xhigh", "qoderwork", "qwen3.7-max|xhigh"},
+		{"qodercn:qwen3.7-max|xhigh", "qodercn", "qwen3.7-max|xhigh"},
 		// 未知前缀 → 主链路裸名
 		{"unknown:x", "cn", "unknown:x"},
 		// 裸名

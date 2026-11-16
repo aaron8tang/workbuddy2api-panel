@@ -41,6 +41,8 @@ type modelEntry struct {
 	IsDefault      bool     `json:"is_default"`
 	PriceFactor    *float64 `json:"price_factor,omitempty"`
 	MaxInputTokens int      `json:"max_input_tokens"`
+	// Tags 上游运营标签（is_free / 限时免费等，透出到面板模型页，2026-11-01 补）。
+	Tags []string `json:"tags,omitempty"`
 }
 
 func (m modelEntry) enabled() bool { return m.Enable == nil || *m.Enable }

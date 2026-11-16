@@ -8,9 +8,9 @@ import (
 	"errors"
 	"log"
 	"strings"
-	"sync"
 	"time"
 
+	"github.com/linguo2625469/workbuddy2api-panel/internal/batchgate"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/stagger"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/trae/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/trae/pool"
@@ -31,11 +31,12 @@ type Config struct {
 type Scheduler struct {
 	cfg Config
 
-	// batchMu 全局批量闸门（与主池 scheduler 同口径，2026-10-23 事故整改第二阶段）：
+	// batch 全局批量闸门（与主池 scheduler 同口径，2026-10-23 事故整改第二阶段）：
 	// 签到/重试/积分刷新/token 预刷新四类批量互斥——RetryLoop 每 15min tick 与
 	// 9 点签到、CreditsLoop 启动即刷与定时签到等都可能交叉，两批并行会同窗口
-	// 打同一账号。忙时 TryLock 失败直接拒绝（定时任务下轮再跑）。零值可用。
-	batchMu sync.Mutex
+	// 打同一账号。忙时 TryAcquire 失败直接拒绝（定时任务下轮再跑），拒绝日志与
+	// 面板提示带「正在执行「…」」。零值可用。
+	batch batchgate.Gate
 }
 
 // New 构建。
@@ -88,15 +89,15 @@ func (s *Scheduler) Run(ctx context.Context) {
 			}
 			h := time.Now().Hour()
 			if contains(s.cfg.RefreshHours, h) {
-				if s.tryAcquireBatch("trae 定时刷新") {
+				if s.tryAcquireBatch("trae 定时刷新", false) {
 					s.doRefresh()
-					s.batchMu.Unlock()
+					s.batch.Release()
 				}
 			}
 			if s.cfg.CheckinHour == h {
-				if s.tryAcquireBatch("trae 定时签到") {
+				if s.tryAcquireBatch("trae 定时签到", true) {
 					s.doCheckin()
-					s.batchMu.Unlock()
+					s.batch.Release()
 				}
 			}
 		}
@@ -127,27 +128,33 @@ func contains(hours []int, h int) bool {
 	return false
 }
 
-// tryAcquireBatch 全局批量闸门：拿到即独占批量执行权（调用方负责 Unlock），
+// tryAcquireBatch 全局批量闸门：拿到即独占批量执行权（调用方负责 Release），
 // 拿不到返回 false 并落一行拒绝日志（定时任务下轮再跑）。
-func (s *Scheduler) tryAcquireBatch(who string) bool {
-	if s.batchMu.TryLock() {
-		return true
+// 日志带「正在执行「…」」：checkin=true（被拒的是全量签到）时附结束后要不要
+// 重新手动触发的结论——占用方是签到/重试类则本轮已被覆盖，否则提示重新触发。
+func (s *Scheduler) tryAcquireBatch(who string, checkin bool) bool {
+	ok, note := s.batch.TryAcquire(batchgate.Hold{Name: who, Checkin: checkin})
+	if !ok {
+		log.Printf("[trae] scheduler: %s 本轮跳过（闸门互斥），%s", who, note)
 	}
-	log.Printf("[trae] scheduler: 批量任务执行中，%s 本轮跳过（闸门互斥）", who)
-	return false
+	return ok
 }
+
+// CheckinBusy 全量签到入口的忙态探测（面板 409 提示用）：
+// 空闲返回 (false, "")；占用返回 (true, 含占用方名与签到覆盖结论的提示)。
+func (s *Scheduler) CheckinBusy() (bool, string) { return s.batch.CheckinBusyNote() }
 
 // RunCheckinNow 立即对所有账号执行签到 + 积分刷新 + 解冻（手动入口，闸门互斥忙时拒绝）。
 // 冷却中的账号也参与（签到就是为了解冻它们）；禁用的跳过。
 func (s *Scheduler) RunCheckinNow() {
-	if !s.tryAcquireBatch("trae 手动签到") {
+	if !s.tryAcquireBatch("trae 手动签到", true) {
 		return
 	}
-	defer s.batchMu.Unlock()
+	defer s.batch.Release()
 	s.doCheckin()
 }
 
-// doCheckin 签到遍历本体（调用方必须已持有 batchMu）：定时槽走 Run() → 本函数。
+// doCheckin 签到遍历本体（调用方必须已持有 batch 闸门）：定时槽走 Run() → 本函数。
 func (s *Scheduler) doCheckin() {
 	first := true
 	for _, st := range s.cfg.Pool.List() {
@@ -171,11 +178,13 @@ func (s *Scheduler) doCheckin() {
 // RunCheckinRetries 对退避到期的账号补一次签到（intraday 重试，闸门互斥忙时跳过）。
 // 退避公式与持久化见 pool.NoteCheckinRateLimited；成功/已签到清零。
 // Source: autumnsentiment/Trae2api-cn @ 2403954 + @ 165ac6e
+// 持有者 Checkin=true：签到重试会自动补上受限账号的签到（重试闭环自愈），
+// 被拒的全量签到无需在它结束后重新手动触发。
 func (s *Scheduler) RunCheckinRetries() {
-	if !s.tryAcquireBatch("trae 签到重试") {
+	if !s.tryAcquireBatch("trae 签到重试", true) {
 		return
 	}
-	defer s.batchMu.Unlock()
+	defer s.batch.Release()
 	first := true
 	for _, st := range s.cfg.Pool.List() {
 		if st.Disabled {
@@ -219,14 +228,14 @@ func (s *Scheduler) RetryLoop(ctx context.Context, interval time.Duration) {
 // 与签到路径共享 refreshCredits：SetCreditExpiry 覆盖内存快照时触发权威余量差
 // 校准（pool.calibrateLocked），使 DeductCredits 的换算系数逐步收敛到真实值。
 func (s *Scheduler) RunCreditsNow() {
-	if !s.tryAcquireBatch("trae 积分刷新") {
+	if !s.tryAcquireBatch("trae 积分刷新", false) {
 		return
 	}
-	defer s.batchMu.Unlock()
+	defer s.batch.Release()
 	s.doCredits()
 }
 
-// doCredits 积分明细遍历本体（调用方必须已持有 batchMu）。
+// doCredits 积分明细遍历本体（调用方必须已持有 batch 闸门）。
 func (s *Scheduler) doCredits() {
 	first := true
 	for _, st := range s.cfg.Pool.List() {
@@ -268,9 +277,39 @@ func (s *Scheduler) CreditsLoop(ctx context.Context) {
 	}
 }
 
+// CheckinOutcome 单账号签到结果（批量与单账号共用口径）。
+type CheckinOutcome struct {
+	OK      bool   `json:"ok"`
+	Already bool   `json:"already,omitempty"`
+	// RateLimited 上游 9074 限流（已轮换设备并记录退避，等退避到期自动补签）。
+	RateLimited bool `json:"rate_limited,omitempty"`
+	// Busy 调度器批量闸门被占（未发起任何上游调用）。
+	Busy bool   `json:"busy,omitempty"`
+	Msg  string `json:"msg,omitempty"`
+}
+
+// CheckinOne 单账号立即签到 + 积分刷新 + 解冻（面板每账号「签到」按钮）。
+// 与批量共享 batch 闸门：批量执行中返回 Busy（面板提示稍后重试），批量期间
+// 单账号绝不与批量同刻打同一账号。单账号是单次上游调用（非批量扇出，无需分钟级
+// 错峰），同步返回结果。第二个返回值 false = 池内无该 uid 或无 token。
+func (s *Scheduler) CheckinOne(uid string) (CheckinOutcome, bool) {
+	if !s.tryAcquireBatch("trae 单账号签到", false) {
+		return CheckinOutcome{Busy: true, Msg: "渠道批量任务执行中，请稍后再试"}, true
+	}
+	defer s.batch.Release()
+	a := s.cfg.Pool.AuthByUID(uid)
+	if a == nil || a.RefreshTokenValue() == "" {
+		return CheckinOutcome{}, false
+	}
+	st, _ := s.cfg.Pool.Status(uid)
+	out := s.checkinAccount(st, a)
+	s.refreshCredits(st, a)
+	return out, true
+}
+
 // checkinAccount 单账号一次 status→claim。9074 时轮换设备并记录退避
 // （status 限流换 ID 重查一次，claim 限流等退避到期）；成功/已签到清零退避。
-func (s *Scheduler) checkinAccount(st pool.Status, a *auth.Auth) {
+func (s *Scheduler) checkinAccount(st pool.Status, a *auth.Auth) CheckinOutcome {
 	identity := upstream.CheckinIdentity(a)
 	deviceID, pinned := upstream.CheckinDevice(identity, s.cfg.Pool.CheckinGeneration(st.UID))
 	checkedIn, _, enable, err := s.statusWithRefresh(a, deviceID)
@@ -282,15 +321,16 @@ func (s *Scheduler) checkinAccount(st pool.Status, a *auth.Auth) {
 	}
 	if err != nil {
 		log.Printf("[trae] checkin status %s: %v", st.UID, err)
-		return
+		return CheckinOutcome{Msg: err.Error(), RateLimited: errors.Is(err, upstream.ErrCheckinRateLimited)}
 	}
 	if checkedIn {
 		s.cfg.Pool.ClearCheckinRetry(st.UID)
+		s.cfg.Pool.NoteCheckinDone(st.UID) // 面板「已签」按钮（与主池同口径）
 		log.Printf("[trae] checkin %s: already checked in", st.UID)
-		return
+		return CheckinOutcome{Already: true, Msg: "今天已签到"}
 	}
 	if !enable {
-		return
+		return CheckinOutcome{Msg: "签到未开启（上游未开放签到）"}
 	}
 	if err := s.cfg.Upstream.CheckinClaim(a, deviceID); err != nil {
 		if errors.Is(err, upstream.ErrCheckinRateLimited) {
@@ -300,13 +340,15 @@ func (s *Scheduler) checkinAccount(st pool.Status, a *auth.Auth) {
 			}
 			after := s.cfg.Pool.NoteCheckinRateLimited(st.UID)
 			log.Printf("[trae] checkin claim %s: retry after %s", st.UID, after.Format("15:04:05"))
-		} else {
-			log.Printf("[trae] checkin claim %s: %v", st.UID, err)
+			return CheckinOutcome{RateLimited: true, Msg: "上游限流（9074），已安排 " + after.Format("15:04:05") + " 后自动补签"}
 		}
-		return
+		log.Printf("[trae] checkin claim %s: %v", st.UID, err)
+		return CheckinOutcome{Msg: err.Error()}
 	}
 	s.cfg.Pool.ClearCheckinRetry(st.UID)
+	s.cfg.Pool.NoteCheckinDone(st.UID) // 面板「已签」按钮（与主池同口径）
 	log.Printf("[trae] checkin %s: ok", st.UID)
+	return CheckinOutcome{OK: true, Msg: "签到成功"}
 }
 
 // statusWithRefresh 查签到状态；401/1001 认证失败时刷新 token 落盘后只重试一次。
@@ -341,8 +383,39 @@ func isCheckinAuthFailure(err error) bool {
 // refreshCredits 查积分明细 + 解冻（有积分的冷却账号恢复）+ 记录最早积分到期时刻。
 // 明细来自 ide_user_ent_usage 权益包列表（EntPacks）：remain 聚合值驱动解冻，
 // 各包 expire_time 的最小值写进池（跨渠道「谁先到期用谁」排序的真实数据源）。
+//
+// 401/1001 自愈（2026-10-26 jinkun 实案）：token 过期时先刷新再重试一次（口径同
+// 签到路径的 statusWithRefresh）。积分环每 6h 一遍，这让它成为 3 点预刷新之外的
+// 自愈兜底——预刷新 slot 撞上停机/闸门错过而漏刷的账号，最多死 6h 而不是死到
+// 下一个预刷新 slot。
+//
+// 主动续期（同日收口）：进入 RefreshSkew（默认 24h）刷新窗口的账号在这里直接
+// 预续期，口径对齐 3 点预刷新（doRefresh）与聊天选号（RefreshTokenIfNeeded）。
+// 签到（手动/定时/重试）与积分刷新（手动/定时）全部汇聚到本函数，一处检查即
+// 全路径覆盖；窗口内续期后 ~13 天内不会重复触发，上游调用量不变。
 func (s *Scheduler) refreshCredits(st pool.Status, a *auth.Auth) {
+	if a.NeedsRefresh(s.cfg.RefreshSkew) {
+		if err := s.cfg.Upstream.RefreshToken(a); err != nil {
+			log.Printf("[trae] ent-usage %s: 预续期失败: %v", st.UID, err)
+		} else {
+			if serr := a.SaveAtomic(); serr != nil {
+				log.Printf("[trae] ent-usage %s 预续期落盘: %v", st.UID, serr)
+			}
+			log.Printf("[trae] ent-usage %s: token 进入 %s 刷新窗口，已预续期", st.UID, s.cfg.RefreshSkew)
+		}
+	}
 	packs, err := s.cfg.Upstream.EntPacks(a)
+	if err != nil && isCheckinAuthFailure(err) {
+		if rerr := s.cfg.Upstream.RefreshToken(a); rerr != nil {
+			log.Printf("[trae] ent-usage %s: %v（自愈刷新也失败: %v）", st.UID, err, rerr)
+			return
+		}
+		if serr := a.SaveAtomic(); serr != nil {
+			log.Printf("[trae] ent-usage %s 自愈刷新落盘: %v", st.UID, serr)
+		}
+		log.Printf("[trae] ent-usage %s: 认证失效，已自愈刷新 token 并重试", st.UID)
+		packs, err = s.cfg.Upstream.EntPacks(a)
+	}
 	if err != nil {
 		log.Printf("[trae] ent-usage %s: %v", st.UID, err)
 		return
@@ -363,14 +436,14 @@ func (s *Scheduler) refreshCredits(st pool.Status, a *auth.Auth) {
 
 // RunRefreshNow 立即对所有账号刷新 token；session 失效的自动禁用（闸门互斥忙时拒绝）。
 func (s *Scheduler) RunRefreshNow() {
-	if !s.tryAcquireBatch("trae token 刷新") {
+	if !s.tryAcquireBatch("trae token 刷新", false) {
 		return
 	}
-	defer s.batchMu.Unlock()
+	defer s.batch.Release()
 	s.doRefresh()
 }
 
-// doRefresh token 预刷新遍历本体（调用方必须已持有 batchMu）。
+// doRefresh token 预刷新遍历本体（调用方必须已持有 batch 闸门）。
 func (s *Scheduler) doRefresh() {
 	first := true
 	for _, st := range s.cfg.Pool.List() {

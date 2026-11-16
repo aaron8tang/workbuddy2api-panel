@@ -53,12 +53,58 @@ func deriveID(a *auth.Auth, salt string) string {
 	return hex.EncodeToString(sum[:18]) // 36 hex chars
 }
 
+// ---------------------------------------------------------------------------
+// per-account 硬件画像（2026-10-26）：此前所有账号共享同一份硬件指纹
+// （win32/x64/10.0.26220/20核/24G）——「N 台机器配置一模一样」本身是弱关联指纹。
+// 改为按 uid 稳定派生：同账号跨重启恒定（画像漂移同样是风控信号），账号间互异；
+// 组合从真实市售配置表选取（hash 选型），保证值域合法、画像彼此自洽。
+// ---------------------------------------------------------------------------
+
+// hwOption 一个硬件维度的候选集（均取自真实市售 Windows 台式/笔记本配置）。
+type hwOption struct {
+	values []string
+}
+
+// pick 按种子稳定选一个候选（对空候选集回退首项）。
+func (o hwOption) pick(seed byte) string {
+	if len(o.values) == 0 {
+		return ""
+	}
+	return o.values[int(seed)%len(o.values)]
+}
+
+// 硬件画像候选集。OS 版本取 Windows 10/11 真实 build（含 26100/26220 系 Win11 24H2、
+// 22631 系 23H2、19045 系 Win22H2）；CPU 核心数覆盖 6~24 核主流段位；
+// 内存 8~64GB（桌面端上报单位 GB）。
+var (
+	hwOSVersion = hwOption{values: []string{
+		"10.0.26100", "10.0.26200", "10.0.26220", // Win11 24H2/25H2 段
+		"10.0.22631", "10.0.22635", // Win11 23H2 段
+		"10.0.19045", // Win10 22H2 段（仍有存量）
+	}}
+	hwCPUCores = hwOption{values: []string{"6", "8", "10", "12", "14", "16", "20", "24"}}
+	hwMemoryGB = hwOption{values: []string{"8", "16", "16", "24", "32", "32", "64"}} // 16/32 加权（市售主流）
+	hwArch     = hwOption{values: []string{"x64"}}                                   // 桌面端实测恒 x64
+)
+
+// accountHWProfile 按 uid 稳定派生的硬件画像。指纹源取「uid+域盐」，
+// 与 deriveID 同族但盐不同——machineId 与硬件画像无派生关系，避免一次泄露全联动。
+func accountHWProfile(uid string) (osVersion, cpuCores, memoryGB, arch string) {
+	if uid == "" {
+		// 匿名请求沿用项目通用默认（与改前常量一致），不参与随机化。
+		return "10.0.26220", "20", "24", "x64"
+	}
+	sum := sha256.Sum256([]byte("wb2a:hwprofile:" + uid))
+	return hwOSVersion.pick(sum[0]), hwCPUCores.pick(sum[1]), hwMemoryGB.pick(sum[2]), hwArch.pick(sum[3])
+}
+
 // DesktopEvent 桌面端事件：业务字段任意（map），公共指纹由 ReportDesktopEvent 注入。
 type DesktopEvent map[string]any
 
 // desktopFingerprint 公共桌面指纹字段（注入每个事件，覆盖同名业务键）。
 func desktopFingerprint(a *auth.Auth) map[string]any {
 	now := time.Now().UnixMilli()
+	osVersion, cpuCores, memoryGB, arch := accountHWProfile(a.UID)
 	return map[string]any{
 		"timezone":     "Asia/Shanghai",
 		"reportDelay":  2000,
@@ -76,10 +122,10 @@ func desktopFingerprint(a *auth.Auth) map[string]any {
 		"extName":      "workbuddy-desktop",
 		"extVersion":   "5.5.6",
 		"os":           "win32",
-		"arch":         "x64",
-		"osVersion":    "10.0.26220",
-		"cpuCores":     20,
-		"memorySize":   24,
+		"arch":         arch,
+		"osVersion":    osVersion,
+		"cpuCores":     cpuCores,
+		"memorySize":   memoryGB,
 		"timestamp":    now,
 		"presentAt":    now,
 	}
@@ -408,6 +454,43 @@ func (c *Client) MarketExpertList(a *auth.Auth, expertType string) ([]MarketExpe
 	}
 	if err := json.Unmarshal(data, &out); err != nil {
 		return nil, fmt.Errorf("expert list parse: %w", err)
+	}
+	return out.Experts, nil
+}
+
+// MarketExpertSearch 按关键词搜索专家市场（keyword 字段，2026-10-31 实测有效：
+// 传 "无畏契约" 精确命中 3 个专家；search_keyword/query/name 三个字段上游忽略）。
+// 用于「指定专家体验」类任务——专家不在推荐列表前 N 页，只能靠搜索定位。
+func (c *Client) MarketExpertSearch(a *auth.Auth, keyword string) ([]MarketExpert, error) {
+	body := map[string]any{
+		"page": 1, "page_size": 20, "sort_by": "reco_rank", "sort_order": "desc",
+		"keyword": keyword,
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequest(http.MethodPost, c.chatBase(a)+"/portal/operation-platform/market/expert/list", bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", desktopUA)
+	req.Header.Set("X-Domain", c.chatBase(a))
+	req.Header.Set("X-Product", "SaaS")
+	if a.UID != "" {
+		req.Header.Set("X-User-Id", a.UID)
+	}
+	var out struct {
+		Experts []MarketExpert `json:"experts"`
+	}
+	data, err := c.doJSON(req)
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, fmt.Errorf("expert search parse: %w", err)
 	}
 	return out.Experts, nil
 }

@@ -126,7 +126,8 @@
     "quota_cooldown": "10m",
     "rate_cooldown": "2m",
     "err_threshold": 3,
-    "err_cooldown": "5m"
+    "err_cooldown": "5m",
+    "user_agent": ""
   },
   "officeace": {
     "enabled": true,
@@ -134,7 +135,17 @@
     "max_rotate": 3,
     "soft_cooldown": "2m",
     "err_threshold": 3,
-    "err_cooldown": "5m"
+    "err_cooldown": "5m",
+    "user_agent": ""
+  },
+  "doubao": {
+    "enabled": true,
+    "auth_dir": "",
+    "state_file": "./data/doubao_state.json",
+    "max_rotate": 3,
+    "err_threshold": 3,
+    "err_cooldown": "5m",
+    "user_agent": ""
   },
   "autoclaw": {
     "enabled": true,
@@ -142,6 +153,7 @@
     "max_rotate": 3,
     "soft_cooldown": "10m",
     "err_threshold": 3,
-    "err_cooldown": "5m"
+    "err_cooldown": "5m",
+    "user_agent": ""
   }
 }

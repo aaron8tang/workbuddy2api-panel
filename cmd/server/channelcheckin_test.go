@@ -1,4 +1,4 @@
-package main
+﻿package main
 
 import (
 	"encoding/json"
@@ -50,7 +50,7 @@ func TestChannelCheckinExclude(t *testing.T) {
 	if !c.channelCheckinExcluded("autoclaw") {
 		t.Error("autoclaw 应在排除名单里")
 	}
-	if c.channelCheckinExcluded("trae") || c.channelCheckinExcluded("officeace") || c.channelCheckinExcluded("qoderwork") {
+	if c.channelCheckinExcluded("trae") || c.channelCheckinExcluded("officeace") || c.channelCheckinExcluded("qodercn") {
 		t.Error("未列出的渠道不应被排除")
 	}
 }

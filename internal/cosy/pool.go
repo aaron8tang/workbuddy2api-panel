@@ -58,6 +58,8 @@ type Status struct {
 	Disabled  bool      `json:"disabled"`
 	ErrCount  int       `json:"err_count,omitempty"`
 	Exhausted bool      `json:"exhausted,omitempty"`
+	// CheckinDone 本地今日已签到（签到成功/已领取幂等均算；跨零点自然过期）。
+	CheckinDone bool `json:"checkin_done,omitempty"`
 }
 
 type poolEntry struct {
@@ -67,6 +69,8 @@ type poolEntry struct {
 	reason   string
 	until    time.Time
 	errCount int
+	// lastCheckinDay 本地「今日已签」标记（"2006-01-02"，跨零点自然过期）。
+	lastCheckinDay string
 }
 
 func (e *poolEntry) healthy(now time.Time) bool {
@@ -87,6 +91,8 @@ type acctState struct {
 	MachineID    string    `json:"machine_id,omitempty"`
 	MachineToken string    `json:"machine_token,omitempty"`
 	MachineType  string    `json:"machine_type,omitempty"`
+	// LastCheckinDay 本地「今日已签」标记（"2006-01-02"），跨零点自然过期；重启不丢。
+	LastCheckinDay string `json:"last_checkin_day,omitempty"`
 }
 
 type poolStateFile struct {
@@ -304,6 +310,17 @@ func (p *Pool) NoteSuccess(uid string) {
 	}
 }
 
+// NoteCheckinDone 标记账号今日已签到（签到成功与「已签到」幂等均算）。
+// 记录本地日期，跨零点自然过期；不触碰冷却/禁用（域正交）。面板「已签」数据源。
+func (p *Pool) NoteCheckinDone(uid string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e, ok := p.byUID[uid]; ok {
+		e.lastCheckinDay = time.Now().Format("2006-01-02")
+		p.saveLocked()
+	}
+}
+
 // Status 查询单账号状态。
 func (p *Pool) Status(uid string) (Status, bool) {
 	p.mu.RLock()
@@ -347,6 +364,7 @@ func (p *Pool) statusOf(uid string, e *poolEntry) Status {
 		Disabled:  e.disabled,
 		ErrCount:  e.errCount,
 		Exhausted: e.credits <= 0,
+		CheckinDone: e.lastCheckinDay == now.Format("2006-01-02"),
 	}
 }
 
@@ -376,10 +394,11 @@ func (p *Pool) load() {
 					MachineType:  s.MachineType,
 				},
 			},
-			credits:  s.Credits,
-			disabled: s.Disabled,
-			reason:   s.Reason,
-			until:    s.Until,
+			credits:        s.Credits,
+			disabled:       s.Disabled,
+			reason:         s.Reason,
+			until:          s.Until,
+			lastCheckinDay: s.LastCheckinDay,
 		}
 	}
 }
@@ -395,13 +414,14 @@ func (p *Pool) saveLocked() {
 			fp = e.a.Fingerprint
 		}
 		sf.Accounts[uid] = acctState{
-			Credits:      e.credits,
-			Disabled:     e.disabled,
-			Reason:       e.reason,
-			Until:        e.until,
-			MachineID:    fp.MachineID,
-			MachineToken: fp.MachineToken,
-			MachineType:  fp.MachineType,
+			Credits:        e.credits,
+			Disabled:       e.disabled,
+			Reason:         e.reason,
+			Until:          e.until,
+			MachineID:      fp.MachineID,
+			MachineToken:   fp.MachineToken,
+			MachineType:    fp.MachineType,
+			LastCheckinDay: e.lastCheckinDay,
 		}
 	}
 	raw, err := json.MarshalIndent(sf, "", "  ")

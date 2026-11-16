@@ -31,16 +31,44 @@ const (
 	BenefitBalancePath = "/api/v1/user/tokens/balance"
 	// BenefitClaimPath benefit 档案注册（幂等）。
 	BenefitClaimPath = "/api/v1/benefit/claim"
+	// 活动福利（每日签到领积分）三端点：**区域 API 根路径**（不是福利网关）。
+	// 来源：CodeArts Agent 桌面端 vscode-codebot 逆向
+	// （`_welfareDeliveryUrl=${policyCenterDomain}/v1/ops/delivery` 等，policyCenterDomain
+	// 商业版即 snap-access 根）。GET delivery 拉活动列表，POST claim 领取，
+	// POST confirm 确认到账。channel 固定 "IDE"（桌面端同款）。
+	ActivityDeliveryPath = "/v1/ops/delivery"
+	ActivityClaimPath    = "/v1/ops/claim"
+	ActivityConfirmPath  = "/v1/ops/confirm"
+	// ActivityChannel 活动渠道标识（桌面端写死 "IDE"）。
+	ActivityChannel = "IDE"
 	// MaxOutputTokens 上游平台级硬顶（65537 起整条拒收，目录自述不可信）。
 	MaxOutputTokens = int64(65536)
 )
 
 // Upstream 上游客户端。
-type Upstream struct{ HTTP *http.Client }
+type Upstream struct {
+	HTTP *http.Client
+	// UserAgent 出站 UA 覆盖（config codearts.user_agent）；空 = 不设 UA 头
+	//（Go http 默认）。签名头组内注入——华为云 SDK 签名覆盖全部显式头。
+	UserAgent string
+}
 
 // NewUpstream 生产默认。
 func NewUpstream() *Upstream {
 	return &Upstream{HTTP: &http.Client{Timeout: 180 * time.Second}}
+}
+
+// withUA 头组追加渠道 UA（未显式带 User-Agent 且配置非空时）；返回原头组无需追加。
+func (u *Upstream) withUA(headers [][2]string) [][2]string {
+	if u == nil || u.UserAgent == "" {
+		return headers
+	}
+	for _, kv := range headers {
+		if strings.EqualFold(kv[0], "User-Agent") {
+			return headers // 调用方已显式给 UA：以调用方为准
+		}
+	}
+	return append(append([][2]string{}, headers...), [2]string{"User-Agent", u.UserAgent})
 }
 
 // signedDo 签名并发出请求，返回 body（调用方负责状态码判定）。
@@ -52,7 +80,7 @@ func (u *Upstream) signedDo(method, rawURL string, headers [][2]string, body []b
 	if domainless {
 		sc.DomainID = ""
 	}
-	signed, err := hwauth.SignSDK(method, rawURL, headers, body, sc, includeHost)
+	signed, err := hwauth.SignSDK(method, rawURL, u.withUA(headers), body, sc, includeHost)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -745,4 +773,121 @@ func (u *Upstream) ClaimBenefit(cred *Credential) (string, error) {
 		}
 	}
 	return "官方已确认 benefit 档案", nil
+}
+
+// ---------------------------------------------------------------------------
+// 活动福利（每日签到领积分）
+//
+// 与福利池（benefit）是两套互不相干的东西：benefit 是「限时免费模型的日池额度」，
+// 活动福利是「活动页面上的领取项」（每日签到 1000 积分、新手礼、邀请礼等）。
+// 桌面端「活动福利」页展示的就是本组接口。
+// ---------------------------------------------------------------------------
+
+// ActivityCampaign 活动投放条目（字段名与桌面端一致）。
+type ActivityCampaign struct {
+	ID                 int     `json:"campaignId"`
+	Title              string  `json:"title"`
+	Status             string  `json:"status"`      // ELIGIBLE/CLAIMED/CONFIRMED/CONSUMED/空
+	Claimable          bool    `json:"claimable"`   // 上游二次确认的「此刻可领」
+	BenefitUnit        string  `json:"benefitUnit"` // CREDIT = 积分
+	BenefitAmount      float64 `json:"benefitAmount"`
+	PendingTotalAmount float64 `json:"pendingTotalAmount"`
+	Extra              struct {
+		StartTime string `json:"startTime"`
+		EndTime   string `json:"endTime"`
+	} `json:"extra"`
+}
+
+// ActivityClaimResult 单活动领取结果。
+type ActivityClaimResult struct {
+	CampaignID int     `json:"campaign_id"`
+	Title      string  `json:"title"`
+	OK         bool    `json:"ok"`
+	Status     string  `json:"status,omitempty"`
+	Credits    float64 `json:"credits,omitempty"`
+	Msg        string  `json:"msg,omitempty"`
+}
+
+// activityEnvelope 活动接口统一信封：{code, message, data}。
+type activityEnvelope struct {
+	Code    *int            `json:"code"`
+	Message string          `json:"message"`
+	Data    json.RawMessage `json:"data"`
+}
+
+// activityRequest 活动接口请求（区域 API 根路径、区域签名口径）。
+//
+// 与福利网关的区别：includeHost=false + domainless=false（福利网关是 true/true）。
+// 头对齐桌面端 Rz()：Agent-Type: PromptCenter + X-Language（桌面端另带 x-auth-token，
+// 那是登录态 token；AK/SK 签名路径不需要）。
+func (u *Upstream) activityRequest(method, path string, body any, cred *Credential) (json.RawMessage, error) {
+	var raw []byte
+	if body != nil {
+		var err error
+		if raw, err = json.Marshal(body); err != nil {
+			return nil, err
+		}
+	}
+	headers := [][2]string{
+		{"Content-Type", "application/json"},
+		{"Accept", "application/json"},
+		{"X-Language", Language},
+		{"Agent-Type", "PromptCenter"},
+	}
+	resp, code, err := u.signedDo(method, BaseURL+path, headers, raw, cred, false, false)
+	if err != nil {
+		return nil, fmt.Errorf("活动福利请求失败: %w", err)
+	}
+	if code != http.StatusOK {
+		return nil, fmt.Errorf("活动福利返回 HTTP %d: %s", code, truncate(string(resp), 200))
+	}
+	var env activityEnvelope
+	if err := json.Unmarshal(resp, &env); err != nil {
+		return nil, fmt.Errorf("活动福利响应不是合法 JSON: %w", err)
+	}
+	if env.Code == nil {
+		return nil, fmt.Errorf("活动福利响应缺少业务码: %s", truncate(string(resp), 200))
+	}
+	if *env.Code != 0 {
+		return nil, fmt.Errorf("活动福利返回 code=%d: %s", *env.Code, truncate(env.Message, 200))
+	}
+	return env.Data, nil
+}
+
+// FetchActivityCampaigns 拉活动列表（GET /v1/ops/delivery?channel=IDE）。
+func (u *Upstream) FetchActivityCampaigns(cred *Credential) ([]ActivityCampaign, error) {
+	data, err := u.activityRequest(http.MethodGet, ActivityDeliveryPath+"?channel="+ActivityChannel, nil, cred)
+	if err != nil {
+		return nil, err
+	}
+	var payload struct {
+		Items *[]ActivityCampaign `json:"items"`
+	}
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return nil, fmt.Errorf("活动列表解析失败: %w", err)
+	}
+	if payload.Items == nil {
+		return nil, fmt.Errorf("活动列表响应缺少 data.items")
+	}
+	return *payload.Items, nil
+}
+
+// ClaimActivity 领取单个活动（POST /v1/ops/claim）。
+// idempotentKey 由调用方生成（桌面端用 campaignId + 时间戳），上游按它去重。
+func (u *Upstream) ClaimActivity(cred *Credential, campaignID int, idempotentKey string) error {
+	_, err := u.activityRequest(http.MethodPost, ActivityClaimPath, map[string]any{
+		"campaignId":    campaignID,
+		"idempotentKey": idempotentKey,
+		"channel":       ActivityChannel,
+	}, cred)
+	return err
+}
+
+// ConfirmActivity 确认活动到账（POST /v1/ops/confirm）。领取后必须确认，否则
+// 积分停在 CLAIMED 未入账（桌面端 claim 成功后立刻 confirm）。
+func (u *Upstream) ConfirmActivity(cred *Credential, campaignID int) error {
+	_, err := u.activityRequest(http.MethodPost, ActivityConfirmPath, map[string]any{
+		"campaignId": campaignID,
+	}, cred)
+	return err
 }

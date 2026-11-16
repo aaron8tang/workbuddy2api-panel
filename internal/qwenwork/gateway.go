@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/linguo2625469/workbuddy2api-panel/internal/batchgate"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/cosy"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/reqlog"
 )
@@ -42,6 +43,11 @@ type Gateway struct {
 	mu             sync.Mutex
 	dynamicModels  []DynamicModel
 	dynamicFetched time.Time
+
+	// checkin 签到批量互斥：面板手动端点与 scheduler 定时钩子可能同时触发
+	// CheckinAll，忙时 TryAcquire 失败返回（2026-10-23 事故整改第二阶段）。
+	// 2026-10-26 换 batchgate：拒绝日志/面板提示带「正在执行「…」」。
+	checkin batchgate.Gate
 }
 
 // New 构建网关并加载 AuthDir 凭证入池。
@@ -137,7 +143,7 @@ func (g *Gateway) fetchDynamic() []DynamicModel {
 		if !ok || cr == nil {
 			continue
 		}
-		if err := cr.EnsureDT(g.cfg.Upstream.OpenAPI); err != nil {
+		if err := cr.EnsureDT(g.cfg.Upstream.Base); err != nil {
 			continue
 		}
 		models, err := g.cfg.Upstream.FetchModels(acct, cr)
@@ -190,6 +196,9 @@ func (g *Gateway) ModelEntries() []map[string]any {
 		}
 		if m.IsVL {
 			e["vision"] = true
+		}
+		if len(m.Tags) > 0 {
+			e["tags"] = m.Tags
 		}
 		out = append(out, e)
 	}
@@ -299,7 +308,7 @@ func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request, bareMo
 			onAccount(acct.UID, acct.Nickname)
 		}
 
-		if err := cr.EnsureDT(g.cfg.Upstream.OpenAPI); err != nil {
+		if err := cr.EnsureDT(g.cfg.Upstream.Base); err != nil {
 			lastErr = err
 			if IsAuthInvalid(err) {
 				g.cfg.Pool.Disable(acct.UID, "auth invalid (re-import required)")
@@ -622,7 +631,7 @@ func (g *Gateway) RefreshHandler(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusConflict, "no_credential", "account has no credential loaded")
 		return
 	}
-	if err := cr.EnsureDT(g.cfg.Upstream.OpenAPI); err != nil {
+	if err := cr.EnsureDT(g.cfg.Upstream.Base); err != nil {
 		if IsAuthInvalid(err) {
 			g.cfg.Pool.Disable(uid, "auth invalid (re-import required)")
 			writeOpenAIError(w, http.StatusConflict, "auth_invalid", err.Error())
@@ -679,6 +688,52 @@ func (g *Gateway) ModelsRefreshHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": len(models)})
+}
+
+// CreditsHandler POST /panel/api/qwenwork/accounts/{uid}/credits —— 查询积分余额。
+// 与 qodercn 的 CreditsHandler 同语义（面板「积分」按钮）：拉上游 quota/usage →
+// SetCredits 回写池 → 超限硬冷却（余额耗尽同款处置）→ 已知余额>0 时解冻。
+// known=false（端点随套餐缺位 404）不回写、明确报「上游未下发额度」。
+func (g *Gateway) CreditsHandler(w http.ResponseWriter, r *http.Request) {
+	uid := r.PathValue("uid")
+	acct := g.cfg.Pool.Get(uid)
+	if acct == nil {
+		writeOpenAIError(w, http.StatusNotFound, "not_found", "unknown account "+uid)
+		return
+	}
+	cr, ok := acct.Data.(*Cred)
+	if !ok || cr == nil {
+		writeOpenAIError(w, http.StatusConflict, "no_credential", "account has no credential loaded")
+		return
+	}
+	// dt 临期先刷新（gateway 签发体系，与 RefreshHandler 同口径），避免拿过期 token 撞 401。
+	if err := cr.EnsureDT(g.cfg.Upstream.Base); err != nil {
+		if IsAuthInvalid(err) {
+			g.cfg.Pool.Disable(uid, "auth invalid (re-import required)")
+			writeOpenAIError(w, http.StatusConflict, "auth_invalid", err.Error())
+		} else {
+			writeOpenAIError(w, http.StatusBadGateway, "refresh_failed", err.Error())
+		}
+		return
+	}
+	remain, known, err := g.cfg.Upstream.QuotaUsage(cr.Token)
+	if err != nil {
+		writeOpenAIError(w, http.StatusBadGateway, "quota_failed", err.Error())
+		return
+	}
+	if !known {
+		// 404：该套餐没有 quota 端点（免费/试用形态），不是故障——如实回给面板。
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "known": false, "credit": 0})
+		return
+	}
+	g.cfg.Pool.SetCredits(uid, remain)
+	exceeded := remain <= 0
+	if exceeded {
+		g.cfg.Pool.Cooldown(uid, cosy.CoolHard, g.cfg.HardCooldown, "余额不足")
+	} else {
+		g.cfg.Pool.ReenableIfCredits(uid, remain)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "known": true, "credit": remain, "exceeded": exceeded})
 }
 
 // ---------------------------------------------------------------------------

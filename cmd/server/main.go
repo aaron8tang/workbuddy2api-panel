@@ -17,17 +17,20 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/linguo2625469/workbuddy2api-panel/internal/apichan"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/autoclaw"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/codearts"
 	cosypool "github.com/linguo2625469/workbuddy2api-panel/internal/cosy"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/doubao"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/livecfg"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/loomy"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/modelgroup"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/officeace"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/panel"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/qoder"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/qoderwork"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/qodercn"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/qwenwork"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/redisstore"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/reqlog"
@@ -53,7 +56,9 @@ const appVersion = "1.13.0-panel"
 // → 整表为空（只签主账号池，老行为）。
 func buildChannelCheckinHooks(cfg *Config,
 	traeSched *traescheduler.Scheduler,
-	qoderworkGw *qoderwork.Gateway,
+	qoderGw *qoder.Gateway,
+	qodercnGw *qodercn.Gateway,
+	qwenworkGw *qwenwork.Gateway,
 	codeartsGw *codearts.Gateway,
 	officeaceGw *officeace.Gateway,
 	autoclawGw *autoclaw.Gateway,
@@ -76,71 +81,28 @@ func buildChannelCheckinHooks(cfg *Config,
 			return []string{"已触发（trae 调度器内部记账，结果见 trae 日志）"}
 		})
 	}
-	// qoderwork：sash campaigns 签到（每账号一行）。
-	if qoderworkGw != nil {
-		add("qoderwork", func() []string {
-			var lines []string
-			for _, r := range qoderworkGw.CheckinAll() {
-				status := "成功"
-				switch {
-				case r.Already:
-					status = "已领过"
-				case r.NoClaim:
-					status = "无活动"
-				case !r.OK:
-					status = "失败"
-				}
-				lines = append(lines, fmt.Sprintf("%s: %s%s", r.UID, status, msgSuffix(r.Msg)))
-			}
-			return lines
-		})
+	// qoder / qodercn / qwenwork：sash campaigns 签到（每账号一行；状态文案在
+	// 渠道内统一维护，手动后台路径与定时路径同口径）。2026-10-26 补齐 qoder/qwenwork。
+	if qoderGw != nil {
+		add("qoder", qoderGw.CheckinLogLines)
+	}
+	if qodercnGw != nil {
+		add("qodercn", qodercnGw.CheckinLogLines)
+	}
+	if qwenworkGw != nil {
+		add("qwenwork", qwenworkGw.CheckinLogLines)
 	}
 	// codearts：福利池档案注册/领取（幂等）。
 	if codeartsGw != nil {
-		add("codearts", func() []string {
-			var lines []string
-			for _, r := range codeartsGw.CheckinAll() {
-				status := "失败"
-				if r.OK {
-					status = "OK"
-				}
-				lines = append(lines, fmt.Sprintf("%s: %s%s", r.UID, status, msgSuffix(r.Msg)))
-			}
-			return lines
-		})
+		add("codearts", codeartsGw.CheckinLogLines)
 	}
 	// officeace：订阅奖励领取（幂等，按天）。
 	if officeaceGw != nil {
-		add("officeace", func() []string {
-			var lines []string
-			for _, r := range officeaceGw.CheckinAll() {
-				status := "失败"
-				if r.OK {
-					status = "OK"
-				}
-				lines = append(lines, fmt.Sprintf("%s: %s%s", r.UID, status, msgSuffix(r.Msg)))
-			}
-			return lines
-		})
+		add("officeace", officeaceGw.CheckinLogLines)
 	}
 	// autoclaw：签到 + 活动福利触发（user-info 是唯一入账动作）。
 	if autoclawGw != nil {
-		add("autoclaw", func() []string {
-			results, anyOK := autoclawGw.CheckinAll()
-			var lines []string
-			for _, r := range results {
-				status := "失败"
-				switch {
-				case r.OK:
-					status = "成功"
-				case r.Already:
-					status = "已签过"
-				}
-				lines = append(lines, fmt.Sprintf("%s: %s%s", r.UID, status, msgSuffix(r.Msg)))
-			}
-			_ = anyOK
-			return lines
-		})
+		add("autoclaw", autoclawGw.CheckinLogLines)
 	}
 	if len(hooks) > 0 {
 		names := make([]string, 0, len(hooks))
@@ -150,14 +112,6 @@ func buildChannelCheckinHooks(cfg *Config,
 		log.Printf("[checkin] 渠道自动签到已启用：%v", names)
 	}
 	return hooks
-}
-
-// msgSuffix 结果摘要里的补充说明（空则不加）。
-func msgSuffix(msg string) string {
-	if msg == "" {
-		return ""
-	}
-	return "（" + msg + "）"
 }
 
 // usagePathFor 由 state 文件路径推出用量文件路径：同目录、文件名 usage.json。
@@ -351,18 +305,20 @@ func main() {
 	}
 
 	// ---------------------------------------------------------------------------
-	// COSY 协议族三渠道（qoder / qoderwork / qwenwork）：独立账号池 + 凭证目录，
-	// 主路由按 "qoder:"/"qoderwork:"/"qwenwork:" 前缀分发。Enabled=false 或无账号
+	// COSY 协议族三渠道（qoder / qodercn / qwenwork）：独立账号池 + 凭证目录，
+	// 主路由按 "qoder:"/"qodercn:"/"qwenwork:" 前缀分发。Enabled=false 或无账号
 	// 时不参与服务（Servable=false、models 不追加条目、handler/panel 对应门面 nil）。
 	// 签名/编码/SSE 底座在 internal/cosy；凭据格式：
 	//   qoder     qoder-<uid>.json     （API-Console 口径：OAuth 设备流 + 持久运行时字段）
-	//   qoderwork qoderwork-<uid>.json （qoderwork2api 口径：dt/drt + 每请求会话）
+	//   qodercn  qodercn-<uid>.json（旧 qoderwork-<uid>.json 兼容；dt/drt + 每请求会话）
 	//   qwenwork  qwenwork-<uid>.json  （千问办公桌面端解密 auth-v2.dat 口径）
 	// ---------------------------------------------------------------------------
 	var qoderGw *qoder.Gateway
-	var qoderworkGw *qoderwork.Gateway
+	var qodercnGw *qodercn.Gateway
 	var qwenworkGw *qwenwork.Gateway
+	var loomyGw *loomy.Gateway
 	var codeartsGw *codearts.Gateway
+	var doubaoGw *doubao.Gateway
 	var officeaceGw *officeace.Gateway
 	var autoclawGw *autoclaw.Gateway
 	if cfg.Qoder.Enabled {
@@ -376,32 +332,41 @@ func main() {
 		}
 		cp := cosypool.NewPool(state)
 		durs := cfg.CosyDurs["qoder"]
+		qc := qoder.NewClient()
+		qc.UserAgent = cfg.Qoder.UserAgent // 空 = 渠道默认 "node"
 		qoderGw = qoder.New(qoder.Config{
-			Pool: cp, Upstream: qoder.NewClient(), AuthDir: dir,
+			Pool: cp, Upstream: qc, AuthDir: dir,
 			MaxRotate: cfg.Qoder.MaxRotate, HardCooldown: durs.Hard,
 			SoftCooldown: durs.Soft, ErrThreshold: cfg.Qoder.ErrThreshold,
 			ErrCooldown: durs.Err, DefaultModel: cfg.Qoder.DefaultModel,
+			UmidPath: cfg.Qoder.UmidPath, UmidEnv: cfg.Qoder.UmidEnv,
+			UmidAgentURL: cfg.Qoder.UmidAgentURL, UmidAgentToken: cfg.Qoder.UmidAgentToken,
+			ClientVersion: qc.OAuth.ClientVersion,
+			// 保活按天记账与池状态同目录，容器重建后仍保留当天幂等结论。
+			KeepaliveStateFile: stateSibling(cfg.StateFile, "qoder_keepalive.json"),
 		})
 		logCosyBoot("qoder", dir, len(qoderGw.Pool().List()))
 	}
-	if cfg.QoderWork.Enabled {
-		dir := cfg.QoderWork.AuthDir
+	if cfg.QoderCN.Enabled {
+		dir := cfg.QoderCN.AuthDir
 		if dir == "" {
 			dir = cfg.AuthDir
 		}
-		state := cfg.QoderWork.StateFile
+		state := cfg.QoderCN.StateFile
 		if state == "" {
-			state = stateSibling(cfg.StateFile, "qoderwork_state.json")
+			state = stateSibling(cfg.StateFile, "qodercn_state.json")
 		}
 		cp := cosypool.NewPool(state)
-		durs := cfg.CosyDurs["qoderwork"]
-		qoderworkGw = qoderwork.New(qoderwork.Config{
-			Pool: cp, Upstream: qoderwork.NewClient(), AuthDir: dir,
-			MaxRotate: cfg.QoderWork.MaxRotate, HardCooldown: durs.Hard,
-			SoftCooldown: durs.Soft, ErrThreshold: cfg.QoderWork.ErrThreshold,
-			ErrCooldown: durs.Err, DefaultModel: cfg.QoderWork.DefaultModel,
+		durs := cfg.CosyDurs["qodercn"]
+		qwc := qodercn.NewClient()
+		qwc.UserAgent = cfg.QoderCN.UserAgent // 空 = 渠道默认 "Go-http-client/2.0"
+		qodercnGw = qodercn.New(qodercn.Config{
+			Pool: cp, Upstream: qwc, AuthDir: dir,
+			MaxRotate: cfg.QoderCN.MaxRotate, HardCooldown: durs.Hard,
+			SoftCooldown: durs.Soft, ErrThreshold: cfg.QoderCN.ErrThreshold,
+			ErrCooldown: durs.Err, DefaultModel: cfg.QoderCN.DefaultModel,
 		})
-		logCosyBoot("qoderwork", dir, len(qoderworkGw.Pool().List()))
+		logCosyBoot("qodercn", dir, len(qodercnGw.Pool().List()))
 	}
 	if cfg.QwenWork.Enabled {
 		dir := cfg.QwenWork.AuthDir
@@ -414,13 +379,37 @@ func main() {
 		}
 		cp := cosypool.NewPool(state)
 		durs := cfg.CosyDurs["qwenwork"]
+		qnc := qwenwork.NewClient()
+		qnc.UserAgent = cfg.QwenWork.UserAgent // 空 = 渠道默认 "undici"
 		qwenworkGw = qwenwork.New(qwenwork.Config{
-			Pool: cp, Upstream: qwenwork.NewClient(), AuthDir: dir,
+			Pool: cp, Upstream: qnc, AuthDir: dir,
 			MaxRotate: cfg.QwenWork.MaxRotate, HardCooldown: durs.Hard,
 			SoftCooldown: durs.Soft, ErrThreshold: cfg.QwenWork.ErrThreshold,
 			ErrCooldown: durs.Err, DefaultModel: cfg.QwenWork.DefaultModel,
 		})
 		logCosyBoot("qwenwork", dir, len(qwenworkGw.Pool().List()))
+	}
+	// Loomy 渠道（讯飞 Loomy 桌面端）：OpenAI 兼容对话（session token）+ 积分控制面。
+	if cfg.Loomy.Enabled {
+		dir := cfg.Loomy.AuthDir
+		if dir == "" {
+			dir = cfg.AuthDir
+		}
+		state := cfg.Loomy.StateFile
+		if state == "" {
+			state = stateSibling(cfg.StateFile, "loomy_state.json")
+		}
+		cp := cosypool.NewPool(state)
+		durs := cfg.CosyDurs["loomy"]
+		lc := loomy.NewClient()
+		lc.UserAgent = cfg.Loomy.UserAgent
+		loomyGw = loomy.New(loomy.Config{
+			Pool: cp, Upstream: lc, AuthDir: dir,
+			MaxRotate: cfg.Loomy.MaxRotate, HardCooldown: durs.Hard,
+			SoftCooldown: durs.Soft, ErrThreshold: cfg.Loomy.ErrThreshold,
+			ErrCooldown: durs.Err, DefaultModel: cfg.Loomy.DefaultModel,
+		})
+		logCosyBoot("loomy", dir, len(loomyGw.Pool().List()))
 	}
 
 	// ---------------------------------------------------------------------------
@@ -443,6 +432,8 @@ func main() {
 			ErrCooldown:   cfg.HWDurs.CodeArtsErr,
 			QuotaCooldown: cfg.HWDurs.CodeArtsQuota,
 			RateCooldown:  cfg.HWDurs.CodeArtsRate,
+			StateFile:     cfg.CodeArts.StateFile,
+			UserAgent:     cfg.CodeArts.UserAgent, // 空 = 不设 UA 头
 		})
 		codeartsGw.StartCallbackServer(cfg.CodeArts.CallbackPort)
 		switch {
@@ -466,11 +457,36 @@ func main() {
 			SoftCooldown: cfg.HWDurs.OfficeAceSoft,
 			ErrThreshold: cfg.OfficeAce.ErrThreshold,
 			ErrCooldown:  cfg.HWDurs.OfficeAceErr,
+			UserAgent:    cfg.OfficeAce.UserAgent, // 空 = 不设 UA 头
 		})
 		if !officeaceGw.HasAccounts() {
 			log.Printf("[officeace] 渠道已启用但暂无账号（%s 下无 officeace-*.json）：面板 Web 登录/导入后即生效", dir)
 		} else {
 			log.Printf("[officeace] 渠道已启用：%d 个账号（模型以 officeace: 前缀暴露）", len(officeaceGw.List()))
+		}
+	}
+	// ---------------------------------------------------------------------------
+	// 豆包工作渠道：独立凭证目录 doubao-*.json（sessionid cookie），主路由按
+	// "doubao:" 前缀分发。Enabled=false 或无账号时不参与服务（零回归）。
+	// 凭据导入：面板粘贴 sessionid（www.doubao.com 登录态 cookie）。
+	// ---------------------------------------------------------------------------
+	if cfg.Doubao.Enabled {
+		dir := cfg.Doubao.AuthDir
+		if dir == "" {
+			dir = cfg.AuthDir
+		}
+		doubaoGw = doubao.New(doubao.Config{
+			AuthDir:      dir,
+			StateFile:    cfg.Doubao.StateFile,
+			MaxRotate:    cfg.Doubao.MaxRotate,
+			ErrThreshold: cfg.Doubao.ErrThreshold,
+			ErrCooldown:  cfg.HWDurs.DoubaoErr,
+			UserAgent:    cfg.Doubao.UserAgent, // 空 = 伪造 Chrome 131 浏览器 UA
+		})
+		if !doubaoGw.HasAccounts() {
+			log.Printf("[doubao] 渠道已启用但暂无账号（%s 下无 doubao-*.json）：面板粘贴 sessionid 导入后即生效", dir)
+		} else {
+			log.Printf("[doubao] 渠道已启用：%d 个账号（模型以 doubao: 前缀暴露）", len(doubaoGw.PoolRef().List()))
 		}
 	}
 	// ---------------------------------------------------------------------------
@@ -491,6 +507,7 @@ func main() {
 			SoftCooldown: cfg.HWDurs.AutoClawSoft,
 			ErrThreshold: cfg.AutoClaw.ErrThreshold,
 			ErrCooldown:  cfg.HWDurs.AutoClawErr,
+			UserAgent:    cfg.AutoClaw.UserAgent, // 空 = 不设 UA 头
 		})
 		if !autoclawGw.HasAccounts() {
 			log.Printf("[autoclaw] 渠道已启用但暂无账号（%s 下无 autoclaw-*.json）：面板手机验证码登录/导入后即生效", dir)
@@ -602,6 +619,10 @@ func main() {
 		log.Printf("模型组已启用：%v（API 形态 /{组名}/v1/chat/completions，OpenAI base_url 填 /{组名}/v1）", names)
 	}
 
+	// API 渠道注册表（用户自添加的 OpenAI 兼容第三方）：面板在线编辑后热替换，
+	// 请求路径按 "api:" 前缀分发（轮换/冷却见 internal/apichan）。
+	apiReg := apichan.NewRegistry(cfg.APIChannels.Channels)
+
 	pn := panel.New(panel.Config{
 		Pool:       p,
 		Usage:      rec,
@@ -619,14 +640,19 @@ func main() {
 		// trae 渠道门面（nil = 渠道关闭：/panel/api/trae/* 不注册）。
 		Trae: traeGw,
 		// COSY 协议族三渠道门面（nil = 渠道关闭：对应 /panel/api/* 不注册）。
-		Qoder:     qoderGw,
-		QoderWork: qoderworkGw,
-		QwenWork:  qwenworkGw,
+		Qoder:    qoderGw,
+		QoderCN:  qodercnGw,
+		QwenWork: qwenworkGw,
+		Loomy:    loomyGw,
 		// 华为云两渠道门面（nil = 渠道关闭）。
 		CodeArts:  codeartsGw,
 		OfficeAce: officeaceGw,
+		// 豆包工作渠道门面（nil = 渠道关闭）。
+		Doubao: doubaoGw,
 		// AutoClaw 门面（nil = 渠道关闭）。
 		AutoClaw: autoclawGw,
+		// API 渠道注册表（nil 不可能——恒非 nil，空清单 = 无候选）。
+		APIChan: apiReg,
 		// 模型上限探测数据（scripts/probe_max_tokens.py --panel-out 写入）：
 		// 与 state 文件同目录，缺省 data/output_probes.json。
 		ProbeFile:  stateSibling(cfg.StateFile, "output_probes.json"),
@@ -635,7 +661,7 @@ func main() {
 			return Load(*cfgPath)
 		},
 		SaveConfig: func(raw []byte) ([]string, error) {
-			return saveConfig(raw, *cfgPath, live, p, up, sch, mgr)
+			return saveConfig(raw, *cfgPath, live, p, up, sch, mgr, apiReg)
 		},
 	})
 	// 成长任务队列每日自动执行（与「执行全部待办」同管线）：Sequential 族零点解锁后
@@ -643,6 +669,9 @@ func main() {
 	sch.SetGrowthHook(pn.RunGrowthQueueOnce)
 	log.SetOutput(io.MultiWriter(os.Stderr, pn.Logs()))
 	server.SetChatLogOutput(io.MultiWriter(os.Stdout, pn.Logs()))
+	// trae 自打的 "| trae #" 表格行同样镜像进面板运行日志（此前只写 stdout，
+	// 面板里 trae 的请求级行一直缺席，只有它的调度日志可见）。
+	trae.SetChatLogOutput(io.MultiWriter(os.Stdout, pn.Logs()))
 
 	h := server.NewHandler(server.Config{
 		Pool:         p,
@@ -666,14 +695,19 @@ func main() {
 		// trae 渠道门面（nil = 渠道关闭：trae: 模型前缀恒 404，零回归）。
 		Trae: traeGw,
 		// COSY 协议族三渠道门面（nil = 渠道关闭：前缀恒 404，零回归）。
-		Qoder:     qoderGw,
-		QoderWork: qoderworkGw,
-		QwenWork:  qwenworkGw,
+		Qoder:    qoderGw,
+		QoderCN:  qodercnGw,
+		QwenWork: qwenworkGw,
+		Loomy:    loomyGw,
 		// 华为云两渠道门面（nil = 渠道关闭：前缀恒 404，零回归）。
 		CodeArts:  codeartsGw,
 		OfficeAce: officeaceGw,
+		// 豆包工作渠道门面（nil = 渠道关闭：前缀恒 404，零回归）。
+		Doubao: doubaoGw,
 		// AutoClaw 门面（nil = 渠道关闭：前缀恒 404，零回归）。
 		AutoClaw: autoclawGw,
+		// API 渠道注册表（"api:" 前缀分发；空清单 = 前缀 404）。
+		APIChan: apiReg,
 	})
 	// 跨渠道失败转移：单渠道连续失败后把请求交给下一个渠道，而不是把错误透传
 	// 给客户端（默认开启；config.failover 可关）。
@@ -690,7 +724,23 @@ func main() {
 
 	// 渠道自动签到：把各渠道的每日动作挂到主签到时点上一起跑（网关 nil = 渠道关闭
 	// = 不挂；schedule.channel_checkin.enabled=false 或渠道在 exclude 名单里也跳过）。
-	sch.SetChannelCheckinHooks(buildChannelCheckinHooks(cfg, traeSched, qoderworkGw, codeartsGw, officeaceGw, autoclawGw))
+	sch.SetChannelCheckinHooks(buildChannelCheckinHooks(cfg, traeSched, qoderGw, qodercnGw, qwenworkGw, codeartsGw, officeaceGw, autoclawGw))
+	// qoder 余额端点（/sash/api/v2/me/usage）随主池余额刷新一并回查。
+	balanceHooks := []scheduler.ChannelCheckinHook{}
+	if qoderGw != nil {
+		balanceHooks = append(balanceHooks, scheduler.ChannelCheckinHook{Name: "qoder", Run: qoderGw.RefreshBalances})
+		// 系统保活时点（schedule.keepalive_hours，默认每天 22:00）把 Qoder 账号
+		// 一起带上：每个账号发一次真实对话累加服务端连续活跃天数。定时与面板
+		// 「全部保活」两条入口都经 doKeepalive，渠道级闸门保证不与签到并发。
+		sch.SetChannelKeepaliveHooks([]scheduler.ChannelCheckinHook{{Name: "qoder", Run: qoderGw.KeepaliveLogLines}})
+	}
+	// loomy 积分端点（/api/v1/points/records）随主池余额刷新一并回查。
+	if loomyGw != nil {
+		balanceHooks = append(balanceHooks, scheduler.ChannelCheckinHook{Name: "loomy", Run: loomyGw.RefreshBalances})
+	}
+	if len(balanceHooks) > 0 {
+		sch.SetChannelBalanceHooks(balanceHooks)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -704,21 +754,22 @@ func main() {
 		go traeSched.CreditsLoop(ctx)
 	}
 	sch.StartBalanceRefresh(ctx, cfg.BalanceRefreshInterval)
-	// 积分包明细每日拉取 + 启动预热：包快照持久化在 state.json（docker 重启不失忆），
-	// 启动时若池内无快照（首次部署/新账号）先拉一轮，之后每天 05:20 刷新一次；
-	// 消耗引发的余额变化由 NoteModelCost 在快照上实时扣减，不打上游。
+	// 启动预热三件套——倍率目录 → 权威余额 → 积分包明细，同一条 goroutine
+	// **严格串行**（风控铁律：同渠道多账号绝不并发打上游，宁可余额数值暂不
+	// 准确；2026-10-23 批量吊销事故口径）。倍率目录只有 2 个请求且是积分保底
+	// 判据的来源，排最前尽早填表。之后每日 05:20 只刷包：余额的后续收敛不
+	// 依赖后台循环——每笔 usage.credit 由 NoteModelCost 实扣、缺 credit 的由
+	// EstimateModelCost 按账本单价估算扣减（内存插值），所以
+	// schedule.balance_refresh_minutes 可调大（如 240）压上游访问频次，而启动
+	// 轮无条件执行（余额刷新开关关闭时也刷），state.json 里的陈旧值不带着跑。
+	// RunBalanceRefreshNow/RunPackageRefreshNow 各自再过全局批量闸门，与运行期
+	// 定时族/面板手动批量互斥。
 	go func() {
+		warmModelRates(ctx, up, p)
+		sch.RunBalanceRefreshNow()
 		sch.RunPackageRefreshNow()
 		sch.StartPackageRefresh(ctx)
 	}()
-
-	// 启动即预热模型积分倍率表：倍率只在 FetchModels/FetchGlobalModelInfos 成功时
-	// 填充（两者均懒触发），重启后到首次 /v1/models 或面板模型页被访问之前，
-	// ModelRate 恒返回空串——积分保底的目录兜底在这段空窗期内形同虚设，触底号
-	// 会被当成「收费未知」放行并打穿（实测：重启后 2 分钟，97 分的账号打收费
-	// 模型归零；倍率表当时尚未建立）。
-	// 异步执行：不阻塞监听启动；失败仅记日志（下一轮懒触发或本轮重试仍可补上）。
-	go warmModelRates(ctx, up, p)
 
 	srv := &http.Server{
 		Addr:              cfg.Listen,
@@ -814,7 +865,7 @@ func panelListenPath(listen string) string {
 // 落盘用"先写 tmp 再 rename"原子替换，且优先保留磁盘上的原始 JSON 结构（只改
 // 面板表单覆盖到的键），避免把用户手写的注释性字段/未知键洗掉——这里直接整体
 // 序列化校验后的配置，未知键在 json.Unmarshal 时已丢失，故先合并原始 map。
-func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up *upstream.Client, sch *scheduler.Scheduler, mgr *modelgroup.Registry) ([]string, error) {
+func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up *upstream.Client, sch *scheduler.Scheduler, mgr *modelgroup.Registry, apiReg *apichan.Registry) ([]string, error) {
 	// 1) 解析原始 JSON 为 map（保留用户手写的未知键），再叠加面板提交的键。
 	oldRaw, err := os.ReadFile(path)
 	if err != nil {
@@ -905,6 +956,22 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	// 模型组热生效：路由 pattern 是通配 {group} 段，注册表整体替换后下一个请求
 	// 即按新清单路由（新增/删除组均无需重启）。
 	mgr.Replace(newCfg.ModelGroups.Groups)
+	// API 渠道热生效：注册表整体替换（冷却状态对仍存在的渠道 ID 保留），
+	// 下一个 "api:" 请求即按新清单轮换。
+	apiReg.Replace(newCfg.APIChannels.Channels)
+
+	// 跨校验（软告警，不阻断保存）：模型组里的 api: 条目应能在 API 渠道清单中
+	// 找到同名启用渠道；找不到说明组引用悬空（渠道被删/停用/改名）。面板
+	// 「API 渠道 → 被组引用」列同步提示，两边口径同源（HasModel 只看启用渠道）。
+	for _, g := range newCfg.ModelGroups.Groups {
+		for _, m := range g.Models {
+			entry, _ := modelgroup.SplitEffort(m)
+			if realm, bare := server.ResolveModel(entry); realm == "api" && !apiReg.HasModel(bare) {
+				log.Printf("WARN: [config] 模型组 %q 引用 api:%q，但 API 渠道中没有该模型的启用渠道（组内该条目不可服务）",
+					g.Name, bare)
+			}
+		}
+	}
 
 	return restartRequiredFields(newCfg), nil
 }
@@ -941,20 +1008,32 @@ func restartRequiredFields(c *Config) []string {
 		"trae.default_model", "trae.work_mode", "trae.work_bridge_url", "trae.work_bridge_token",
 		"trae.credit_reset_day", "trae.user_agent")
 	// COSY 三渠道同 trae 口径：池/网关都是装配期对象，改动需重启。
-	for _, name := range []string{"qoder", "qoderwork", "qwenwork"} {
+	for _, name := range []string{"qoder", "qodercn", "qwenwork"} {
 		out = append(out, name+".enabled", name+".auth_dir", name+".state_file",
 			name+".max_rotate", name+".hard_cooldown", name+".soft_cooldown",
-			name+".err_threshold", name+".err_cooldown", name+".default_model")
+			name+".err_threshold", name+".err_cooldown", name+".default_model", name+".user_agent")
 	}
+	// qoder 的 UMID 身份来源在装配期注入网关，改动需重启。
+	out = append(out, "qoder.umid_path", "qoder.umid_env",
+		"qoder.umid_agent_url", "qoder.umid_agent_token")
+	// Loomy 同 COSY 口径：池/网关都是装配期对象，改动需重启。
+	out = append(out, "loomy.enabled", "loomy.auth_dir", "loomy.state_file",
+		"loomy.max_rotate", "loomy.hard_cooldown", "loomy.soft_cooldown",
+		"loomy.err_threshold", "loomy.err_cooldown", "loomy.default_model", "loomy.user_agent")
 	// 华为云两渠道同 trae 口径：池/网关/回调监听都是装配期对象，改动需重启。
 	out = append(out, "codearts.enabled", "codearts.auth_dir", "codearts.callback_port",
 		"codearts.max_rotate", "codearts.quota_cooldown", "codearts.rate_cooldown",
-		"codearts.err_threshold", "codearts.err_cooldown",
+		"codearts.err_threshold", "codearts.err_cooldown", "codearts.user_agent",
 		"officeace.enabled", "officeace.auth_dir", "officeace.max_rotate",
-		"officeace.soft_cooldown", "officeace.err_threshold", "officeace.err_cooldown")
+		"officeace.soft_cooldown", "officeace.err_threshold", "officeace.err_cooldown",
+		"officeace.user_agent")
+	// 豆包工作渠道同 trae 口径：池/网关都是装配期对象，改动需重启。
+	out = append(out, "doubao.enabled", "doubao.auth_dir", "doubao.state_file",
+		"doubao.max_rotate", "doubao.err_threshold", "doubao.err_cooldown", "doubao.user_agent")
 	// AutoClaw 同 trae 口径：网关是装配期对象（含每小时强制刷新后台任务），改动需重启。
 	out = append(out, "autoclaw.enabled", "autoclaw.auth_dir", "autoclaw.max_rotate",
-		"autoclaw.soft_cooldown", "autoclaw.err_threshold", "autoclaw.err_cooldown")
+		"autoclaw.soft_cooldown", "autoclaw.err_threshold", "autoclaw.err_cooldown",
+		"autoclaw.user_agent")
 	// 渠道自动签到钩子是装配期挂载的（网关对象在启动时注入 scheduler），改动需重启。
 	out = append(out, "schedule.channel_checkin.enabled", "schedule.channel_checkin.exclude")
 	// 跨渠道失败转移配置同样是装配期注入 handler 的（SetFailover），改动需重启。

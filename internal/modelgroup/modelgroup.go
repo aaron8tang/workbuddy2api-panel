@@ -188,17 +188,38 @@ func trimList(in []string) []string {
 }
 
 // BareOf 与 server.resolveModel 同一协议的镜像实现（server 包已 import 本包，
-// 不能反向依赖）：剥 "cn:" / "global:" / "trae:" 前缀取裸模型名；其余形态原样返回。
+// 不能反向依赖）：剥 "cn:" / "global:" / "trae:" / "api:" 前缀取裸模型名；其余
+// 形态原样返回。
 func BareOf(model string) string {
 	idx := strings.IndexByte(model, ':')
 	if idx < 0 {
 		return model
 	}
 	prefix := model[:idx]
-	if prefix != "cn" && prefix != "global" && prefix != "trae" {
+	if prefix != "cn" && prefix != "global" && prefix != "trae" && prefix != "api" {
 		return model
 	}
 	return model[idx+1:]
+}
+
+// CanonicalOf 把客户端点名的组内模型（裸名或带域前缀形态）归一化为组内条目
+// 原文（剥思考强度后缀）。组路由据此把请求 model 改写回条目原文再参与 realm
+// 解析——客户端写裸名 "x" 即可命中条目 "api:x" 的白名单（Allows 按裸名判等），
+// 但不改写的话裸名会被 resolveModel 路由到 cn 主池，组内「条目即渠道」的
+// 语义就断了。同名多域条目并存（如 "cn:glm" 与 "api:glm"）时先按客户端原样
+// 精确匹配，否则取清单序第一个裸名命中条目。非成员返回 ""。
+func (g *Group) CanonicalOf(bare, requested string) string {
+	for _, m := range g.Models {
+		if mm, _ := SplitEffort(m); mm == requested {
+			return mm
+		}
+	}
+	for _, m := range g.Models {
+		if mm, _ := SplitEffort(m); BareOf(mm) == bare {
+			return mm
+		}
+	}
+	return ""
 }
 
 // Allows 报告 bare（裸模型名）是否属于组内模型白名单。白名单为空 = 不限；

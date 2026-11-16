@@ -1,4 +1,4 @@
-// failover_test.go 跨渠道失败转移的判定逻辑单测。
+﻿// failover_test.go 跨渠道失败转移的判定逻辑单测。
 package server
 
 import (
@@ -113,7 +113,7 @@ func TestFailoverCandidates(t *testing.T) {
 		"trae:glm-5.3", "codearts:deepseek-v4.1-flash", "officeace:glm-5.3", "cn:glm-5.3-flash|max",
 	}}
 	// 渠道全部未装配时应当没有候选（零回归：渠道关闭不参与）。
-	got := h.failoverCandidates(grp, "qoderwork", "glm-5.3")
+	got := h.failoverCandidates(grp, "qodercn", "glm-5.3")
 	if len(got) != 0 {
 		t.Fatalf("全渠道未装配时应无候选，实得 %d", len(got))
 	}
@@ -124,6 +124,8 @@ func TestFailoverCandidates(t *testing.T) {
 }
 
 // TestTryChannel 渠道「跑了但一个字节都没写」= 失败可换下一个；写了 = 必须收尾。
+// 同时验证：外层表格行的抑制只对 trae 生效（其余渠道的外层行就是它们的请求级
+// 运行日志），以及子网关写出的状态码会回填进统计对象。
 func TestTryChannel(t *testing.T) {
 	h := &Handler{}
 	st := newChatStat(time.Now(), []byte(`{"model":"x"}`), false)
@@ -131,21 +133,39 @@ func TestTryChannel(t *testing.T) {
 	quiet := &stubChannel{writes: false}
 	rec := httptest.NewRecorder()
 	if h.tryChannel(quiet, rec, httptest.NewRequest("POST", "/v1/chat/completions", nil),
-		[]byte(`{"model":"x"}`), "glm-5.3", st) {
+		[]byte(`{"model":"x"}`), "glm-5.3", "qodercn", st) {
 		t.Error("没写响应的渠道应判定为失败（可换下一个）")
 	}
 	if quiet.calls != 1 {
 		t.Errorf("应调用一次，实得 %d", quiet.calls)
 	}
+	if st.logged {
+		t.Error("非 trae 渠道不应抑制外层表格行（它是该渠道唯一的请求级运行日志）")
+	}
 
 	loud := &stubChannel{writes: true}
 	rec2 := httptest.NewRecorder()
 	if !h.tryChannel(loud, rec2, httptest.NewRequest("POST", "/v1/chat/completions", nil),
-		[]byte(`{"model":"x"}`), "glm-5.3", st) {
+		[]byte(`{"model":"x"}`), "glm-5.3", "qodercn", st) {
 		t.Error("写了响应的渠道应判定为成功（调用方必须收尾）")
 	}
 	if loud.gotModel != "glm-5.3" {
 		t.Errorf("裸模型名未传下去：%q", loud.gotModel)
+	}
+	if st.status != http.StatusOK {
+		t.Errorf("子网关写出的 200 应回填 st.status，实得 %d", st.status)
+	}
+
+	// trae 自打 "| trae #" 行：外层行抑制（防双行记账）。
+	st2 := newChatStat(time.Now(), []byte(`{"model":"x"}`), false)
+	traeStub := &stubChannel{writes: true}
+	if !h.tryChannel(traeStub, httptest.NewRecorder(),
+		httptest.NewRequest("POST", "/v1/chat/completions", nil),
+		[]byte(`{"model":"x"}`), "glm-5.3", "trae", st2) {
+		t.Fatal("trae 写了响应应判定为成功")
+	}
+	if !st2.logged {
+		t.Error("trae 渠道应抑制外层表格行（它自打一行）")
 	}
 }
 

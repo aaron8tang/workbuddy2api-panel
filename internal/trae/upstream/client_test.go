@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/promptcache"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/trae/auth"
@@ -94,6 +96,9 @@ func TestFetchModelsParsesConsumptionRate(t *testing.T) {
 }
 
 func TestRefreshTokenExchange(t *testing.T) {
+	// 夹具用计算出的未来时刻而非硬编码：硬编码会随真实时间流逝变成过去值，
+	// 触发 refreshLocked 的僵尸签发自愈（多交换一次），测试意图失真。
+	future := time.Now().Add(14 * 24 * time.Hour).Unix()
 	c := testClient(func(r *http.Request) (*http.Response, error) {
 		if !strings.HasSuffix(r.URL.Path, EpExchange) {
 			return nil, errors.New("wrong path: " + r.URL.Path)
@@ -105,7 +110,7 @@ func TestRefreshTokenExchange(t *testing.T) {
 		if !bytes.Contains(body, []byte(`"ClientID":"en1oxy7wnw8j9n"`)) || !bytes.Contains(body, []byte(`"RefreshToken":"oldrt"`)) {
 			return nil, errors.New("bad body: " + string(body))
 		}
-		return jsonResp(200, `{"Result":{"Token":"newat","RefreshToken":"newrt","TokenExpireAt":1786805537,"TokenExpireDuration":1209600}}`), nil
+		return jsonResp(200, fmt.Sprintf(`{"Result":{"Token":"newat","RefreshToken":"newrt","TokenExpireAt":%d,"TokenExpireDuration":1209600}}`, future)), nil
 	})
 	a := &auth.Auth{AccessToken: "at", RefreshToken: "oldrt", ExpiresAt: 1, ApiHost: "https://oauth.example"}
 	if err := c.RefreshToken(a); err != nil {
@@ -114,23 +119,67 @@ func TestRefreshTokenExchange(t *testing.T) {
 	if a.AccessToken != "newat" || a.RefreshToken != "newrt" {
 		t.Errorf("tokens not updated: %+v", a)
 	}
-	if a.ExpiresAt != 1786805537 {
-		t.Errorf("expiresAt=%d", a.ExpiresAt)
+	if a.ExpiresAt != future {
+		t.Errorf("expiresAt=%d want %d", a.ExpiresAt, future)
 	}
 }
 
 // TestRefreshTokenExchangeMilliseconds 覆盖上游 TokenExpireAt 返回毫秒的场景：
 // 必须归一化为 Unix 秒后再写 auth.ExpiresAt。
 func TestRefreshTokenExchangeMilliseconds(t *testing.T) {
+	future := time.Now().Add(14 * 24 * time.Hour)
 	c := testClient(func(r *http.Request) (*http.Response, error) {
-		return jsonResp(200, `{"Result":{"Token":"newat","RefreshToken":"newrt","TokenExpireAt":1786847930141,"TokenExpireDuration":1209600}}`), nil
+		return jsonResp(200, fmt.Sprintf(`{"Result":{"Token":"newat","RefreshToken":"newrt","TokenExpireAt":%d,"TokenExpireDuration":1209600}}`, future.UnixMilli())), nil
 	})
 	a := &auth.Auth{AccessToken: "at", RefreshToken: "oldrt", ExpiresAt: 1, ApiHost: "https://oauth.example"}
 	if err := c.RefreshToken(a); err != nil {
 		t.Fatalf("refresh: %v", err)
 	}
-	if a.ExpiresAt != 1786847930 {
-		t.Errorf("expiresAt=%d want 1786847930 (毫秒转秒)", a.ExpiresAt)
+	if a.ExpiresAt != future.Unix() {
+		t.Errorf("expiresAt=%d want %d (毫秒转秒)", a.ExpiresAt, future.Unix())
+	}
+}
+
+// TestRefreshTokenZombieReexchange 覆盖「僵尸签发」自愈（jinkun 实案 2026-10-26）：
+// 会话 14 天窗口死亡后才刷新时，上游第一次 ExchangeToken 仍返回 200 + Token，
+// 但 TokenExpireAt 是已过去的时间（旧会话死线），且 refreshToken 已轮换；
+// 用轮换后的 refreshToken 立即再交换一次才重开新 14 天窗口。
+// refreshLocked 检测到签发即过期必须自动补一次交换。
+func TestRefreshTokenZombieReexchange(t *testing.T) {
+	calls := 0
+	past := time.Now().Add(-time.Hour).Unix()
+	future := time.Now().Add(14 * 24 * time.Hour)
+	c := testClient(func(r *http.Request) (*http.Response, error) {
+		calls++
+		body, _ := io.ReadAll(r.Body)
+		switch calls {
+		case 1:
+			// 第一次交换必须带上旧 refreshToken；返回僵尸过期时刻（秒）。
+			if !bytes.Contains(body, []byte(`"RefreshToken":"oldrt"`)) {
+				return nil, errors.New("call1 bad body: " + string(body))
+			}
+			return jsonResp(200, fmt.Sprintf(`{"Result":{"Token":"zombie","RefreshToken":"rt2","TokenExpireAt":%d}}`, past)), nil
+		case 2:
+			// 第二次交换必须用轮换后的 refreshToken；返回新 14 天窗口（毫秒）。
+			if !bytes.Contains(body, []byte(`"RefreshToken":"rt2"`)) {
+				return nil, errors.New("call2 should use rotated refreshToken: " + string(body))
+			}
+			return jsonResp(200, fmt.Sprintf(`{"Result":{"Token":"fresh","RefreshToken":"rt3","TokenExpireAt":%d}}`, future.UnixMilli())), nil
+		}
+		return nil, errors.New("unexpected extra call")
+	})
+	a := &auth.Auth{AccessToken: "at", RefreshToken: "oldrt", ExpiresAt: 1, ApiHost: "https://oauth.example"}
+	if err := c.RefreshToken(a); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if calls != 2 {
+		t.Errorf("僵尸签发应自动重交换一次，calls=%d", calls)
+	}
+	if a.AccessToken != "fresh" || a.RefreshToken != "rt3" {
+		t.Errorf("tokens=%s/%s want fresh/rt3", a.AccessToken, a.RefreshToken)
+	}
+	if a.ExpiresAt <= time.Now().Unix() {
+		t.Errorf("expiresAt=%d 应已是未来时刻", a.ExpiresAt)
 	}
 }
 
@@ -158,9 +207,10 @@ func TestRefreshTokenIfNeededSkipsFresh(t *testing.T) {
 
 func TestRefreshTokenIfNeededRefreshesExpired(t *testing.T) {
 	calls := 0
+	future := time.Now().Add(14 * 24 * time.Hour)
 	c := testClient(func(r *http.Request) (*http.Response, error) {
 		calls++
-		return jsonResp(200, `{"Result":{"Token":"newat","RefreshToken":"newrt","TokenExpireAt":1786847930141}}`), nil
+		return jsonResp(200, fmt.Sprintf(`{"Result":{"Token":"newat","RefreshToken":"newrt","TokenExpireAt":%d}}`, future.UnixMilli())), nil
 	})
 	a := &auth.Auth{AccessToken: "at", RefreshToken: "rt", ExpiresAt: 1, ApiHost: "https://oauth.example"}
 	refreshed, err := c.RefreshTokenIfNeeded(a, 24*3600*1e9)

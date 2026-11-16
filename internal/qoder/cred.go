@@ -1,6 +1,6 @@
 // Package qoder 实现 Qoder（qoder.sh 国际站）渠道：
 // OAuth 设备流登录（PKCE）+ 每账号持久运行时字段 + COSY 签名对话
-//（internal/cosy 共用底座，ProfileQoder 变体）。
+// （internal/cosy 共用底座，ProfileQoder 变体）。
 // 移植自 thirdparty/qoder/API-Console-main/internal/qoder，只取 Qoder 相关协议，
 // 底座算法收敛到 internal/cosy。
 package qoder
@@ -58,7 +58,43 @@ type Cred struct {
 	RuntimeKey  string
 	RuntimeInfo string
 
+	// 面板状态（不落盘）：签到/余额最近结果。
+	LastCheckinAt  time.Time
+	LastCheckinMsg string
+	Balance        *Balance
+	BalanceAt      time.Time
+
 	mu sync.Mutex
+}
+
+// SetCheckin 记录最近一次签到时间与可读结果。
+func (c *Cred) SetCheckin(at time.Time, msg string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.LastCheckinAt = at
+	c.LastCheckinMsg = msg
+}
+
+// CheckinState 返回最近签到时间与结果。
+func (c *Cred) CheckinState() (time.Time, string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.LastCheckinAt, c.LastCheckinMsg
+}
+
+// SetBalance 记录余额快照。
+func (c *Cred) SetBalance(b *Balance) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.Balance = b
+	c.BalanceAt = time.Now()
+}
+
+// BalanceState 返回余额快照与查询时间。
+func (c *Cred) BalanceState() (*Balance, time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.Balance, c.BalanceAt
 }
 
 // AccessValid 报告 access token 在 now 时刻是否可用。

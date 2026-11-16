@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="zh-CN" data-theme="dark">
 <head>
 <meta charset="utf-8">
@@ -626,6 +626,12 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
       <li><a href="#cosy" data-view="cosy">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 1.8 14 5v6L8 14.2 2 11V5z"/><path d="M2 5l6 3.2L14 5M8 8.2v6"/></svg>
         Qoder 渠道</a></li>
+      <li><a href="#loomy" data-view="loomy">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 1.8 14 5v6L8 14.2 2 11V5z"/><path d="M2 5l6 3.2L14 5M8 8.2v6"/></svg>
+        Loomy 渠道</a></li>
+      <li><a href="#apichan" data-view="apichan">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h6"/><circle cx="12.4" cy="11.5" r="1.6"/></svg>
+        API 渠道</a></li>
       <li><a href="#usage" data-view="usage">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2 13.5h12"/><path d="M4.5 13.5V8.2M8 13.5V3.5M11.5 13.5v-3"/></svg>
         用量</a></li>
@@ -775,11 +781,39 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
       </div>
     </section>
 
-    <!-- Qoder 渠道（COSY 协议族三渠道：qoder / qoderwork / qwenwork） -->
+    <!-- API 渠道（用户自添加的通用 OpenAI 兼容第三方：api: 前缀，失败自动轮换） -->
+    <section class="view" id="view-apichan" hidden>
+      <div class="box">
+        <header>
+          <h3>API 渠道 <span class="hint">用户自添加的通用 OpenAI 兼容渠道（一般是免费 token）：调用模型名 api:&lt;模型&gt;；多条渠道填同一模型名即构成该模型的轮换候选池，失败自动切换下一条并短期冷却（30s 起指数退避，封顶 10 分钟，成功即清零）</span></h3>
+          <span class="grow"></span>
+          <span class="note" id="apichanNote"></span>
+          <button class="xs primary" id="btnApiChanAdd">新增渠道</button>
+        </header>
+        <div class="pad" id="apichanFormPad" hidden>
+          <div class="mg-row"><span class="mg-label">名称</span><input id="apichanName" class="mg-input" style="flex:1" placeholder="如 free-glm（唯一，日志与轮换记录用它标识渠道）"></div>
+          <div class="mg-row"><span class="mg-label">API URL</span><input id="apichanURL" class="mg-input" style="flex:1" placeholder="https://api.example.com/v1（出站拼 /chat/completions）"></div>
+          <div class="mg-row"><span class="mg-label">API Key</span><input id="apichanKey" class="mg-input" type="password" style="flex:1" placeholder="编辑时留空 = 不修改"><button class="xs" id="btnApiChanToggleKey">显示</button></div>
+          <div class="mg-row"><span class="mg-label">模型名称</span><input id="apichanModel" class="mg-input" style="flex:1" placeholder="出站模型名，如 glm-4.7-flash（调用名 api:glm-4.7-flash）"></div>
+          <div class="mg-row"><span class="mg-label">启用</span><input id="apichanEnabled" type="checkbox" checked><span class="grow"></span><span class="note" id="apichanTestNote"></span></div>
+          <div class="mg-row"><span class="mg-label"></span><button class="xs" id="btnApiChanTest">测试连接</button><button class="xs primary" id="btnApiChanSave">保存</button><button class="xs ghost" id="btnApiChanCancel">取消</button></div>
+        </div>
+        <div class="tbl-wrap">
+        <table class="acc">
+          <thead><tr>
+            <th>名称</th><th>API URL</th><th>Key</th><th>模型</th><th>被组引用</th><th>测试</th><th class="c-acts"></th>
+          </tr></thead>
+          <tbody id="apichanBody"></tbody>
+        </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Qoder 渠道（COSY 协议族三渠道：qoder / qodercn / qwenwork） -->
     <section class="view" id="view-cosy" hidden>
       <div class="box" id="cosyDisabled" hidden>
         <header><h3>渠道未启用</h3></header>
-        <div class="pad"><div class="empty"><div class="big">三个渠道均未启用或未装配</div>在 config.json 的 qoder / qoderwork / qwenwork 段启用（缺省已启用）并重启进程后，这里可管理各渠道账号；渠道模型以 qoder: / qoderwork: / qwenwork: 前缀暴露。</div></div>
+        <div class="pad"><div class="empty"><div class="big">三个渠道均未启用或未装配</div>在 config.json 的 qoder / qodercn / qwenwork 段启用（缺省已启用）并重启进程后，这里可管理各渠道账号；渠道模型以 qoder: / qodercn: / qwenwork: 前缀暴露。</div></div>
       </div>
       <div id="cosyMain">
         <div class="box" id="cosyBox-qoder" hidden>
@@ -789,6 +823,8 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
             <span class="note" id="cosyNote-qoder"></span>
             <button class="xs" id="btnCosyImportToggle-qoder">导入凭证</button>
             <button class="xs primary" id="btnCosyLogin-qoder">设备流登录</button>
+            <button class="xs" id="btnCosyCheckin-qoder" title="sash campaigns 每日签到（后台执行，结果见运行日志）">全部签到</button>
+            <button class="xs" id="btnCosyKeepalive-qoder" title="每天对每个账号发一次完整真实对话，累加服务端连续活跃天数（后台串行错峰执行，结果见运行日志）">全部保活</button>
           </header>
           <div class="pad" id="cosyLoginPad-qoder" hidden>
             <div class="mg-row">
@@ -813,47 +849,47 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
           </div>
           <div class="tbl-wrap">
           <table class="acc">
-            <thead><tr><th class="mark" aria-hidden="true"></th><th>账号</th><th>状态</th><th>Token 到期</th><th class="c-acts"></th></tr></thead>
+            <thead><tr><th class="mark" aria-hidden="true"></th><th>账号</th><th>状态</th><th>余额</th><th>Token 到期</th><th class="c-acts"></th></tr></thead>
             <tbody id="cosyBody-qoder"></tbody>
           </table>
           </div>
         </div>
 
-        <div class="box" id="cosyBox-qoderwork" hidden>
+        <div class="box" id="cosyBox-qodercn" hidden>
           <header>
-            <h3>QoderWork <span class="hint">设备流登录（浏览器授权页）或导入凭证 JSON（qoderwork-&lt;uid&gt;.json，嵌套/扁平均可）；模型以 qoderwork: 前缀暴露；余额耗尽硬冷却到次日 4 点</span></h3>
+            <h3>QoderCN <span class="hint">设备流登录（浏览器授权页）或导入凭证 JSON（qodercn-&lt;uid&gt;.json，嵌套/扁平均可）；模型以 qodercn: 前缀暴露；余额耗尽硬冷却到次日 4 点</span></h3>
             <span class="grow"></span>
-            <span class="note" id="cosyNote-qoderwork"></span>
-            <button class="xs" id="btnCosyImportToggle-qoderwork">导入凭证</button>
-            <button class="xs primary" id="btnCosyLogin-qoderwork">设备流登录</button>
-            <button class="xs" id="btnCosyModels-qoderwork" title="强制重拉动态模型目录（1 小时缓存即刻失效）">刷新模型</button>
-            <button class="xs" id="btnCosyCheckin-qoderwork">全部签到</button>
+            <span class="note" id="cosyNote-qodercn"></span>
+            <button class="xs" id="btnCosyImportToggle-qodercn">导入凭证</button>
+            <button class="xs primary" id="btnCosyLogin-qodercn">设备流登录</button>
+            <button class="xs" id="btnCosyModels-qodercn" title="强制重拉动态模型目录（1 小时缓存即刻失效）">刷新模型</button>
+            <button class="xs" id="btnCosyCheckin-qodercn">全部签到</button>
           </header>
-          <div class="pad" id="cosyLoginPad-qoderwork" hidden>
+          <div class="pad" id="cosyLoginPad-qodercn" hidden>
             <div class="mg-row">
               <span class="mg-label">登录</span>
-              <span class="note" id="cosyLoginMsg-qoderwork">正在生成登录链接…</span>
+              <span class="note" id="cosyLoginMsg-qodercn">正在生成登录链接…</span>
             </div>
             <div class="mg-row">
               <span class="mg-label">链接</span>
-              <span class="mg-mono" id="cosyLoginUrl-qoderwork" style="overflow-wrap:anywhere"></span>
-              <button class="xs" id="btnCosyOpenUrl-qoderwork">打开</button>
-              <button class="xs" id="btnCosyCopyUrl-qoderwork">复制</button>
-              <button class="xs ghost" id="btnCosyCancelLogin-qoderwork">取消</button>
+              <span class="mg-mono" id="cosyLoginUrl-qodercn" style="overflow-wrap:anywhere"></span>
+              <button class="xs" id="btnCosyOpenUrl-qodercn">打开</button>
+              <button class="xs" id="btnCosyCopyUrl-qodercn">复制</button>
+              <button class="xs ghost" id="btnCosyCancelLogin-qodercn">取消</button>
             </div>
           </div>
-          <div class="pad" id="cosyImportPad-qoderwork" hidden>
+          <div class="pad" id="cosyImportPad-qodercn" hidden>
             <div class="mg-row">
               <span class="mg-label">导入</span>
-              <textarea id="cosyImportText-qoderwork" class="mg-input" rows="3" style="flex:1" placeholder="粘贴账号凭证 JSON（嵌套 auth/account 或扁平形态）"></textarea>
-              <button class="xs primary" id="btnCosyImport-qoderwork">导入</button>
-              <span class="note" id="cosyImportNote-qoderwork"></span>
+              <textarea id="cosyImportText-qodercn" class="mg-input" rows="3" style="flex:1" placeholder="粘贴账号凭证 JSON（嵌套 auth/account 或扁平形态）"></textarea>
+              <button class="xs primary" id="btnCosyImport-qodercn">导入</button>
+              <span class="note" id="cosyImportNote-qodercn"></span>
             </div>
           </div>
           <div class="tbl-wrap">
           <table class="acc">
             <thead><tr><th class="mark" aria-hidden="true"></th><th>账号</th><th>状态</th><th>余额</th><th>DT 到期</th><th class="c-acts"></th></tr></thead>
-            <tbody id="cosyBody-qoderwork"></tbody>
+            <tbody id="cosyBody-qodercn"></tbody>
           </table>
           </div>
         </div>
@@ -866,6 +902,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
             <button class="xs" id="btnCosyImportToggle-qwenwork">导入凭证</button>
             <button class="xs primary" id="btnCosyLogin-qwenwork">设备流登录</button>
             <button class="xs" id="btnCosyModels-qwenwork" title="强制重拉动态模型目录">刷新模型</button>
+            <button class="xs" id="btnCosyCheckin-qwenwork" title="sash campaigns 每日签到（后台执行，结果见运行日志）">全部签到</button>
           </header>
           <div class="pad" id="cosyLoginPad-qwenwork" hidden>
             <div class="mg-row">
@@ -890,7 +927,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
           </div>
           <div class="tbl-wrap">
           <table class="acc">
-            <thead><tr><th class="mark" aria-hidden="true"></th><th>账号</th><th>状态</th><th>Token 到期</th><th class="c-acts"></th></tr></thead>
+            <thead><tr><th class="mark" aria-hidden="true"></th><th>账号</th><th>状态</th><th>余额</th><th>Token 到期</th><th class="c-acts"></th></tr></thead>
             <tbody id="cosyBody-qwenwork"></tbody>
           </table>
           </div>
@@ -903,6 +940,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
             <button class="xs" id="btnCosyImportToggle-codearts">导入凭证</button>
             <button class="xs primary" id="btnCosyLogin-codearts">Web 登录</button>
             <button class="xs" id="btnCosyModels-codearts" title="强制重拉模型目录（agent/builtin/benefit 三源合并）">刷新模型</button>
+            <button class="xs" id="btnCosyCheckin-codearts" title="每日签到领积分（活动福利：拉活动列表 → 领取 → 确认到账；后台执行，结果见运行日志）">全部签到</button>
           </header>
           <div class="pad" id="cosyLoginPad-codearts" hidden>
             <div class="mg-row">
@@ -929,6 +967,29 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
           <table class="acc">
             <thead><tr><th class="mark" aria-hidden="true"></th><th>账号</th><th>状态</th><th>凭据到期</th><th class="c-acts"></th></tr></thead>
             <tbody id="cosyBody-codearts"></tbody>
+          </table>
+          </div>
+        </div>
+
+        <div class="box" id="cosyBox-doubao" hidden>
+          <header>
+            <h3>豆包工作 <span class="hint">豆包（www.doubao.com）账号池：粘贴 sessionid cookie 导入（doubao-&lt;uid&gt;.json）；模型以 doubao: 前缀暴露；失败自动换号 + 连败冷却；sessionid 失效需重新从浏览器复制</span></h3>
+            <span class="grow"></span>
+            <span class="note" id="cosyNote-doubao"></span>
+            <button class="xs" id="btnCosyImportToggle-doubao">导入凭证</button>
+          </header>
+          <div class="pad" id="cosyImportPad-doubao" hidden>
+            <div class="mg-row">
+              <span class="mg-label">导入</span>
+              <textarea id="cosyImportText-doubao" class="mg-input" rows="3" style="flex:1" placeholder="粘贴 www.doubao.com 的 sessionid cookie 值（DevTools → Application → Cookies → sessionid）；也可粘贴 {"session_id":"...","nickname":"备注"}"></textarea>
+              <button class="xs primary" id="btnCosyImport-doubao">导入</button>
+              <span class="note" id="cosyImportNote-doubao"></span>
+            </div>
+          </div>
+          <div class="tbl-wrap">
+          <table class="acc">
+            <thead><tr><th class="mark" aria-hidden="true"></th><th>账号</th><th>状态</th><th>冷却至</th><th class="c-acts"></th></tr></thead>
+            <tbody id="cosyBody-doubao"></tbody>
           </table>
           </div>
         </div>
@@ -1009,6 +1070,37 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
             <tbody id="cosyBody-autoclaw"></tbody>
           </table>
           </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Loomy 渠道（讯飞 Loomy 桌面端登录态导入制） -->
+    <section class="view" id="view-loomy" hidden>
+      <div class="box" id="loomyDisabled" hidden>
+        <header><h3>渠道未启用</h3></header>
+        <div class="pad"><div class="empty"><div class="big">Loomy 渠道未启用或未装配</div>在 config.json 的 loomy 段启用（缺省已启用）并重启进程后，这里可管理 Loomy 账号；渠道模型以 loomy: 前缀暴露。</div></div>
+      </div>
+      <div class="box" id="cosyBox-loomy" hidden>
+        <header>
+          <h3>Loomy <span class="hint">讯飞 Loomy：导入桌面端登录态 auth-session.json（session/userid/phone，导入制无登录流）；模型以 loomy: 前缀暴露；session 约 14 天有效，失效需重新从桌面端登录后导出</span></h3>
+          <span class="grow"></span>
+          <span class="note" id="cosyNote-loomy"></span>
+          <button class="xs" id="btnLoomyImportToggle">导入凭证</button>
+          <button class="xs" id="btnLoomyModels" title="强制重拉动态模型目录（1 小时缓存即刻失效）">刷新模型</button>
+        </header>
+        <div class="pad" id="loomyImportPad" hidden>
+          <div class="mg-row">
+            <span class="mg-label">导入</span>
+            <textarea id="loomyImportText" class="mg-input" rows="3" style="flex:1" placeholder="粘贴 auth-session.json 内容（{"session":"...","userid":"...","phone":"..."}）；Windows 桌面端默认在 C:\Users\Public\Loomy\<hash>\userData\auth-session.json"></textarea>
+            <button class="xs primary" id="btnLoomyImport">导入</button>
+            <span class="note" id="loomyImportNote"></span>
+          </div>
+        </div>
+        <div class="tbl-wrap">
+        <table class="acc">
+          <thead><tr><th class="mark" aria-hidden="true"></th><th>账号</th><th>状态</th><th>积分</th><th>导入时间</th><th class="c-acts"></th></tr></thead>
+          <tbody id="cosyBody-loomy"></tbody>
+        </table>
         </div>
       </div>
     </section>
@@ -1098,7 +1190,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
             <option value="global">国际版 Global</option>
             <option value="trae">TRAE 渠道</option>
             <option value="qoder">Qoder</option>
-            <option value="qoderwork">QoderWork</option>
+            <option value="qodercn">QoderCN</option>
             <option value="qwenwork">千问办公</option>
           </select>
           <select id="mdCap" aria-label="按能力筛选">
@@ -1320,7 +1412,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
                 <input type="checkbox" name="channel_checkin_enabled"></div>
               <label class="fld"><span class="lb">排除渠道（逗号分隔，可留空）</span>
                 <input name="channel_checkin_exclude" placeholder="例如：codearts, autoclaw">
-                <span class="hint">已启用且有账号的渠道，在签到时点一并执行各自每日动作（trae 签到 / qoderwork 领签到 / codearts 福利池 / officeace 领奖励 / autoclaw 签到+活跃）。留空 = 全部参与。改动需重启。</span></label>
+                <span class="hint">已启用且有账号的渠道，在签到时点一并执行各自每日动作（trae 签到 / qodercn 领签到 / codearts 福利池 / officeace 领奖励 / autoclaw 签到+活跃）。留空 = 全部参与。改动需重启。</span></label>
             </div>
             <div class="hr"></div>
             <div class="grid2">
@@ -1420,6 +1512,34 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
               <label class="fld"><span class="lb">trae 渠道 User-Agent</span>
                 <input name="trae_user_agent" placeholder="留空 = hertz">
                 <span class="hint">仅 trae 模型 SOLO 请求；签到/积分不受影响；需重启</span></label>
+            </div>
+            <div class="hr"></div>
+            <div class="grid3">
+              <label class="fld"><span class="lb">qoder 渠道 User-Agent</span>
+                <input name="qoder_user_agent" placeholder="留空 = node">
+                <span class="hint">对话链；需重启</span></label>
+              <label class="fld"><span class="lb">QoderCN 渠道 User-Agent</span>
+                <input name="qodercn_user_agent" placeholder="留空 = Go-http-client/2.0">
+                <span class="hint">对话 + 控制面；需重启</span></label>
+              <label class="fld"><span class="lb">qwenwork 渠道 User-Agent</span>
+                <input name="qwenwork_user_agent" placeholder="留空 = undici">
+                <span class="hint">对话 + 控制面；需重启</span></label>
+            </div>
+            <div class="grid3">
+              <label class="fld"><span class="lb">codearts 渠道 User-Agent</span>
+                <input name="codearts_user_agent" placeholder="留空 = 不发 UA 头">
+                <span class="hint">全链路（参与签名）；需重启</span></label>
+              <label class="fld"><span class="lb">officeace 渠道 User-Agent</span>
+                <input name="officeace_user_agent" placeholder="留空 = 不发 UA 头">
+                <span class="hint">对话 + 控制面（参与签名）；需重启</span></label>
+              <label class="fld"><span class="lb">autoclaw 渠道 User-Agent</span>
+                <input name="autoclaw_user_agent" placeholder="留空 = 不发 UA 头">
+                <span class="hint">对话 + userapi；需重启</span></label>
+            </div>
+            <div class="grid3">
+              <label class="fld"><span class="lb">doubao 渠道 User-Agent</span>
+                <input name="doubao_user_agent" placeholder="留空 = Chrome 131 浏览器指纹">
+                <span class="hint">豆包 Web 全链路；需重启</span></label>
             </div>
             <div class="hr"></div>
             <div class="grid2">

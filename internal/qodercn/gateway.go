@@ -1,7 +1,7 @@
-// gateway.go QoderWork 渠道网关：/v1/chat/completions 轮转调度 + 面板管理端点。
-// 轮转范式对齐 qoderwork2api internal/server/handler.go，池操作改用 internal/cosy
+﻿// gateway.go QoderCN 渠道网关：/v1/chat/completions 轮转调度 + 面板管理端点。
+// 轮转范式对齐 QoderCN2api internal/server/handler.go，池操作改用 internal/cosy
 // 通用池（PickExcluding + Get，无租约/无 Enabled 概念）。
-package qoderwork
+package qodercn
 
 import (
 	"encoding/json"
@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/linguo2625469/workbuddy2api-panel/internal/batchgate"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/cosy"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/reqlog"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/stagger"
@@ -25,7 +26,7 @@ import (
 type Config struct {
 	Pool         *cosy.Pool
 	Upstream     *Client
-	AuthDir      string // qoderwork-<uid>.json 凭证目录
+	AuthDir      string // QoderCN-<uid>.json 凭证目录
 	MaxRotate    int
 	HardCooldown time.Duration // 余额耗尽
 	SoftCooldown time.Duration // 429 / 404
@@ -34,7 +35,7 @@ type Config struct {
 	DefaultModel string
 }
 
-// Gateway QoderWork 渠道门面。
+// Gateway QoderCN 渠道门面。
 type Gateway struct {
 	cfg Config
 
@@ -45,9 +46,10 @@ type Gateway struct {
 	dynamicModels  []DynamicModel
 	dynamicFetched time.Time
 
-	// checkinMu 签到批量互斥：面板手动端点与 scheduler 定时钩子可能同时触发
-	// CheckinAll，忙时 TryLock 失败返回空（2026-10-23 事故整改第二阶段）。
-	checkinMu sync.Mutex
+	// checkin 签到批量互斥：面板手动端点与 scheduler 定时钩子可能同时触发
+	// CheckinAll，忙时 TryAcquire 失败返回（2026-10-23 事故整改第二阶段）。
+	// 2026-10-26 换 batchgate：拒绝日志/面板提示带「正在执行「…」」。
+	checkin batchgate.Gate
 }
 
 // New 构建网关并加载 AuthDir 凭证入池。
@@ -115,7 +117,7 @@ func (g *Gateway) HasAccounts() bool { return len(g.cfg.Pool.List()) > 0 }
 // ---------------------------------------------------------------------------
 
 // staticModels 动态目录不可得时的静态兜底（客户端名 → 上游 key），
-// 移植自 qoderwork2api handler.go fallbackModelMap。
+// 移植自 QoderCN2api handler.go fallbackModelMap。
 var staticModels = []DynamicModel{
 	{Key: "auto", DisplayName: "Auto"},
 	{Key: "qmodel_preview", DisplayName: "Qwen3.8-Max-Preview"},
@@ -177,7 +179,7 @@ func (g *Gateway) fetchDynamic() []DynamicModel {
 	return nil
 }
 
-// ModelEntries 面板/客户端模型清单（id 带 "qoderwork:" 前缀）。
+// ModelEntries 面板/客户端模型清单（id 带 "qodercn:" 前缀）。
 func (g *Gateway) ModelEntries() []map[string]any {
 	infos := g.fetchDynamic()
 	var out []map[string]any
@@ -191,10 +193,10 @@ func (g *Gateway) ModelEntries() []map[string]any {
 			name = NormalizeModelName(m.DisplayName)
 		}
 		e := map[string]any{
-			"id":           "qoderwork:" + name,
+			"id":           "qodercn:" + name,
 			"object":       "model",
 			"created":      1753600000,
-			"owned_by":     "qoderwork",
+			"owned_by":     "QoderCN",
 			"upstream_key": m.Key,
 			"reasoning":    m.IsReasoning || IsReasoningModel(m.Key),
 		}
@@ -209,6 +211,9 @@ func (g *Gateway) ModelEntries() []map[string]any {
 		}
 		if m.IsVL {
 			e["vision"] = true
+		}
+		if len(m.Tags) > 0 {
+			e["tags"] = m.Tags
 		}
 		out = append(out, e)
 	}
@@ -260,7 +265,7 @@ func (g *Gateway) resolveModelKey(model string) (string, bool) {
 // maxBodyBytes 请求体上限（对齐 trae/主链路 8MB）。
 const maxBodyBytes = 8 << 20
 
-// ChatCompletions 处理一次 QoderWork 渠道对话（已由主路由剥 "qoderwork:" 前缀）。
+// ChatCompletions 处理一次 QoderCN 渠道对话（已由主路由剥 "qodercn:" 前缀）。
 // bareModel 为前缀后的裸模型名；onAccount 选号上报回调（可 nil）。
 // onOutcome：SSE 已 200 的流内业务错误经它回传面板 outcome（reqlog.OutcomeReporter）。
 func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request, bareModel string,
@@ -404,7 +409,7 @@ func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request, bareMo
 			serr := cosy.StreamAsOpenAIPrefixed(w, pre, rest, model, flush)
 			rc.Close()
 			if serr != nil {
-				log.Printf("qoderwork_chat uid=%s model=%s: stream error: %v", acct.UID, modelKey, serr)
+				log.Printf("qodercn_chat uid=%s model=%s: stream error: %v", acct.UID, modelKey, serr)
 				// 内容已写出后的流内错误无法再换号（响应已 200）——只记账冷却。
 				var ie2 *cosy.InStreamError
 				if errors.As(serr, &ie2) {
@@ -436,7 +441,7 @@ func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request, bareMo
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
-	msg := "all qoderwork accounts unavailable (cooling/disabled)"
+	msg := "all qodercn accounts unavailable (cooling/disabled)"
 	if lastErr != nil {
 		msg += ": " + lastErr.Error()
 	}
@@ -494,7 +499,7 @@ func (g *Gateway) accountSummaries() []AccountSummary {
 	return out
 }
 
-// AccountsHandler GET /panel/api/qoderwork/accounts
+// AccountsHandler GET /panel/api/qodercn/accounts
 func (g *Gateway) AccountsHandler(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"accounts": g.accountSummaries()})
 }
@@ -504,7 +509,7 @@ type ImportRequest struct {
 	JSON string `json:"json"`
 }
 
-// LoginStartHandler POST /panel/api/qoderwork/login：发起设备授权，返回浏览器
+// LoginStartHandler POST /panel/api/qodercn/login：发起设备授权，返回浏览器
 // 授权 URL（用户在页面登录/扫码确认后，凭 nonce 轮询结果）。
 func (g *Gateway) LoginStartHandler(w http.ResponseWriter, r *http.Request) {
 	tx, err := StartLogin()
@@ -527,7 +532,7 @@ func (g *Gateway) LoginStartHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// LoginResultHandler GET /panel/api/qoderwork/login/result?nonce=：轮询授权结果。
+// LoginResultHandler GET /panel/api/qodercn/login/result?nonce=：轮询授权结果。
 // pending → 202 {status:"pending"}；成功 → 落盘入池后 {status:"ok",...}；
 // 未知/过期 nonce → 404 {status:"expired"}。
 func (g *Gateway) LoginResultHandler(w http.ResponseWriter, r *http.Request) {
@@ -554,7 +559,7 @@ func (g *Gateway) LoginResultHandler(w http.ResponseWriter, r *http.Request) {
 	g.admitCred(w, cr, "login")
 }
 
-// LoginCancelHandler POST /panel/api/qoderwork/login/cancel：放弃授权事务。
+// LoginCancelHandler POST /panel/api/qodercn/login/cancel：放弃授权事务。
 func (g *Gateway) LoginCancelHandler(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Nonce string `json:"nonce"`
@@ -575,11 +580,11 @@ func (g *Gateway) admitCred(w http.ResponseWriter, cr *Cred, via string) {
 		}
 	}
 	g.cfg.Pool.Add(cosy.NewAccount(cr.UID, cr.Nickname, cosy.Fingerprint{}, cr))
-	log.Printf("qoderwork account added via %s: uid=%s nick=%s", via, cr.UID, cr.Nickname)
+	log.Printf("qodercn account added via %s: uid=%s nick=%s", via, cr.UID, cr.Nickname)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "uid": cr.UID})
 }
 
-// ImportHandler POST /panel/api/qoderwork/accounts/import
+// ImportHandler POST /panel/api/qodercn/accounts/import
 func (g *Gateway) ImportHandler(w http.ResponseWriter, r *http.Request) {
 	var req ImportRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil || strings.TrimSpace(req.JSON) == "" {
@@ -599,7 +604,7 @@ func (g *Gateway) ImportHandler(w http.ResponseWriter, r *http.Request) {
 	g.admitCred(w, cr, "import")
 }
 
-// DeleteHandler DELETE /panel/api/qoderwork/accounts/{uid}
+// DeleteHandler DELETE /panel/api/qodercn/accounts/{uid}
 func (g *Gateway) DeleteHandler(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
 	if uid == "" {
@@ -607,7 +612,7 @@ func (g *Gateway) DeleteHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if g.cfg.AuthDir != "" {
-		_ = os.Remove(filepath.Join(g.cfg.AuthDir, "qoderwork-"+uid+".json"))
+		_ = os.Remove(filepath.Join(g.cfg.AuthDir, "qodercn-"+uid+".json"))
 	}
 	g.cfg.Pool.Remove(uid)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -619,7 +624,7 @@ type PatchRequest struct {
 	Nickname string `json:"nickname"`
 }
 
-// PatchHandler PATCH /panel/api/qoderwork/accounts/{uid}
+// PatchHandler PATCH /panel/api/qodercn/accounts/{uid}
 func (g *Gateway) PatchHandler(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
 	var req PatchRequest
@@ -650,7 +655,7 @@ func (g *Gateway) PatchHandler(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-// RefreshHandler POST /panel/api/qoderwork/accounts/{uid}/refresh
+// RefreshHandler POST /panel/api/qodercn/accounts/{uid}/refresh
 // 刷新 dt + 积分 + 套餐，并把凭证写回 AuthDir。
 func (g *Gateway) RefreshHandler(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
@@ -689,11 +694,11 @@ func (g *Gateway) RefreshHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// JSONHandler GET /panel/api/qoderwork/accounts/{uid}/json —— 原始凭证 JSON。
+// JSONHandler GET /panel/api/qodercn/accounts/{uid}/json —— 原始凭证 JSON。
 func (g *Gateway) JSONHandler(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
 	if g.cfg.AuthDir != "" {
-		raw, err := os.ReadFile(filepath.Join(g.cfg.AuthDir, "qoderwork-"+uid+".json"))
+		raw, err := os.ReadFile(filepath.Join(g.cfg.AuthDir, "qodercn-"+uid+".json"))
 		if err == nil {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.WriteHeader(http.StatusOK)
@@ -710,7 +715,7 @@ func (g *Gateway) JSONHandler(w http.ResponseWriter, r *http.Request) {
 	writeOpenAIError(w, http.StatusNotFound, "not_found", "unknown account "+uid)
 }
 
-// ModelsRefreshHandler POST /panel/api/qoderwork/models/refresh —— 强制刷新动态目录。
+// ModelsRefreshHandler POST /panel/api/qodercn/models/refresh —— 强制刷新动态目录。
 func (g *Gateway) ModelsRefreshHandler(w http.ResponseWriter, r *http.Request) {
 	g.mu.Lock()
 	g.dynamicModels = nil
@@ -724,7 +729,7 @@ func (g *Gateway) ModelsRefreshHandler(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": len(models)})
 }
 
-// CreditsHandler POST /panel/api/qoderwork/accounts/{uid}/credits —— 手动刷新积分。
+// CreditsHandler POST /panel/api/qodercn/accounts/{uid}/credits —— 手动刷新积分。
 func (g *Gateway) CreditsHandler(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
 	acct := g.cfg.Pool.Get(uid)
@@ -817,60 +822,181 @@ type CheckinResult struct {
 	// Already 今天已领取；NoClaim 暂无可领取活动（均不算失败）。
 	Already bool `json:"already,omitempty"`
 	NoClaim bool `json:"no_claim,omitempty"`
+	// Busy 渠道批量闸门被占（未发起任何上游调用）。
+	Busy bool `json:"busy,omitempty"`
 }
 
-// CheckinAll 全部账号签到。纯函数形态——面板端点与 scheduler 自动签到共用同一份
-// 逻辑（此前内联在 HTTP handler 里）。
+// checkinResultLine 单账号签到结果 → 日志行（uid: 状态（msg））。批量与手动
+// 路径共用同一份状态文案，保证两条路径日志口径一致。
+func checkinResultLine(r CheckinResult) string {
+	status := "成功"
+	switch {
+	case r.Already:
+		status = "已领过"
+	case r.NoClaim:
+		status = "无活动"
+	case !r.OK:
+		status = "失败"
+	}
+	line := r.UID + ": " + status
+	if r.Msg != "" {
+		line += "（" + r.Msg + "）"
+	}
+	return line
+}
+
+// CheckinAll 全部账号签到。串行 + 账号间 stagger.Heavy 错峰；每账号签到完**立即
+// 落一行日志**（时间戳 = 真实上游调用时刻）。此前把整批结果攒到最后统一输出，
+// 7 个账号的行全部带同一秒时间戳，被误读成「同秒并发签到」（2026-11-14 整改）。
+// 忙时拒绝并落日志（带正在执行的任务名）。
 func (g *Gateway) CheckinAll() []CheckinResult {
-	if !g.checkinMu.TryLock() {
-		log.Printf("[qoderwork] checkin: 批量签到执行中，本次触发跳过（闸门互斥）")
+	ok, note := g.checkin.TryAcquire(batchgate.Hold{Name: "批量签到", Checkin: true})
+	if !ok {
+		log.Printf("[qodercn] checkin: 本次触发跳过（闸门互斥），%s", note)
 		return nil
 	}
-	defer g.checkinMu.Unlock()
+	defer g.checkin.Release()
 	var out []CheckinResult
 	first := true
 	for _, st := range g.cfg.Pool.List() {
-		res := CheckinResult{UID: st.UID}
-		acct := g.cfg.Pool.Get(st.UID)
-		cr, ok := acct.Data.(*Cred)
-		if acct == nil || !ok || cr == nil {
-			res.Msg = "no credential"
-			out = append(out, res)
-			continue
-		}
-		if err := cr.EnsureDT(g.cfg.Upstream.Base); err != nil {
-			res.Msg = err.Error()
-			out = append(out, res)
-			continue
-		}
 		// 账号间随机错峰（2026-10-23 事故整改）：同渠道多账号绝不批量同刻打上游。
 		if !first {
 			time.Sleep(stagger.Heavy())
 		}
 		first = false
-		outcome, err := g.cfg.Upstream.CheckinV2(cr.DT)
-		if err != nil {
-			res.Msg = errString(err)
-			out = append(out, res)
-			continue
-		}
-		res.OK = outcome.OK
-		res.Already = outcome.Already
-		res.NoClaim = outcome.NoClaim
-		res.Msg = outcome.Msg
-		if outcome.OK {
-			if remain, _, qerr := g.cfg.Upstream.QuotaUsage(cr.DT); qerr == nil {
-				g.cfg.Pool.ReenableIfCredits(st.UID, remain)
-			}
-		}
+		res := g.checkinAccount(st)
+		log.Printf("[qodercn] checkin %s", checkinResultLine(res))
 		out = append(out, res)
 	}
 	return out
 }
 
-// CheckinHandler POST /panel/api/qoderwork/checkin —— 全部账号签到。
+// CheckinOne 单账号立即签到（面板每账号「签到」按钮）。与批量共享 checkin 闸门：
+// 批量执行中返回 Busy（面板提示稍后重试），批量期间单账号绝不与批量同刻打同一账号。
+// 单账号是单次上游调用（非批量扇出，无需分钟级错峰），同步返回结果。
+// 第二个返回值 false = 池内无该 uid。
+func (g *Gateway) CheckinOne(uid string) (CheckinResult, bool) {
+	if g.cfg.Pool.Get(uid) == nil {
+		return CheckinResult{}, false
+	}
+	ok, note := g.checkin.TryAcquire(batchgate.Hold{Name: "单账号签到", Checkin: false})
+	if !ok {
+		log.Printf("[qodercn] checkin %s: 单账号签到跳过（闸门互斥），%s", uid, note)
+		return CheckinResult{UID: uid, Busy: true, Msg: "渠道批量任务执行中（" + g.checkin.OwnerName() + "），请稍后再试"}, true
+	}
+	defer g.checkin.Release()
+	st, _ := g.cfg.Pool.Status(uid)
+	return g.checkinAccount(st), true
+}
+
+// checkinAccount 单账号一次签到（批量与单账号共用）。调用方必须已持有 checkin 闸门；
+// 账号间错峰由调用方决定（仅批量路径 stagger，单账号单次调用不错峰）。
+func (g *Gateway) checkinAccount(st cosy.Status) CheckinResult {
+	res := CheckinResult{UID: st.UID}
+	acct := g.cfg.Pool.Get(st.UID)
+	if acct == nil {
+		res.Msg = "no credential"
+		return res
+	}
+	cr, ok := acct.Data.(*Cred)
+	if !ok || cr == nil {
+		res.Msg = "no credential"
+		return res
+	}
+	if err := cr.EnsureDT(g.cfg.Upstream.Base); err != nil {
+		res.Msg = err.Error()
+		return res
+	}
+	outcome, err := g.cfg.Upstream.CheckinV2(cr.DT)
+	if err != nil {
+		res.Msg = errString(err)
+		return res
+	}
+	res.OK = outcome.OK
+	res.Already = outcome.Already
+	res.NoClaim = outcome.NoClaim
+	res.Msg = outcome.Msg
+	// 「今日已签」标记（与主池同口径）：领取成功 / 已领取幂等 / 暂无可领（视为
+	// 今日已处理完）均算——面板账号行「已签」按钮数据源。
+	if res.OK || res.Already || res.NoClaim {
+		g.cfg.Pool.NoteCheckinDone(st.UID)
+	}
+	if outcome.OK {
+		if remain, _, qerr := g.cfg.Upstream.QuotaUsage(cr.DT); qerr == nil {
+			g.cfg.Pool.ReenableIfCredits(st.UID, remain)
+		}
+	}
+	return res
+}
+
+// CheckinOneHandler POST /panel/api/qodercn/accounts/{uid}/checkin：单账号立即签到。
+func (g *Gateway) CheckinOneHandler(w http.ResponseWriter, r *http.Request) {
+	uid := r.PathValue("uid")
+	res, ok := g.CheckinOne(uid)
+	if !ok {
+		writeOpenAIError(w, http.StatusNotFound, "not_found", "unknown account "+uid)
+		return
+	}
+	if res.Busy {
+		writeOpenAIError(w, http.StatusConflict, "busy", res.Msg)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// checkinSummaryLines 批量结果 → 单行摘要（完成数 + 成功/已领过/无活动/失败计数）。
+func checkinSummaryLines(results []CheckinResult) []string {
+	var okN, alreadyN, noClaimN, failN int
+	for _, r := range results {
+		switch {
+		case r.OK:
+			okN++
+		case r.Already:
+			alreadyN++
+		case r.NoClaim:
+			noClaimN++
+		default:
+			failN++
+		}
+	}
+	return []string{fmt.Sprintf("完成 %d 账号：成功 %d / 已领过 %d / 无活动 %d / 失败 %d",
+		len(results), okN, alreadyN, noClaimN, failN)}
+}
+
+// CheckinLogLines 全部账号签到并返回单行摘要。逐账号明细已由 CheckinAll 实时落
+// 日志（时间戳 = 真实调用时刻），本函数只给 scheduler 钩子一个完成信号，不再
+// 逐行重复输出。nil = 渠道忙（已自行落日志）或无账号。
+func (g *Gateway) CheckinLogLines() []string {
+	results := g.CheckinAll()
+	if len(results) == 0 {
+		return nil
+	}
+	return checkinSummaryLines(results)
+}
+
+// CheckinHandler POST /panel/api/qodercn/checkin —— 全部账号签到。
+// 2026-10-25 后台化：账号间分钟级错峰（stagger.Heavy）后同步等待会把浏览器
+// fetch 挂死数分钟——后台执行、立即返回，结果由 CheckinAll 逐账号实时落运行日志
+//（前端轮询日志区）。
+// 2026-10-26 忙时改 409 回显：原先无条件 200，闸门拒绝只落运行日志，前端
+// 「已发起」的 toast 与实际结果脱节（说明文案与 CheckinAll 的拒绝日志同源）。
 func (g *Gateway) CheckinHandler(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"results": g.CheckinAll()})
+	if busy, note := g.checkin.CheckinBusyNote(); busy {
+		log.Printf("[qodercn] panel: 手动全量签到跳过：批量任务执行中")
+		writeOpenAIError(w, http.StatusConflict, "busy", "签到未发起（闸门互斥）："+note)
+		return
+	}
+	go func() {
+		lines := g.CheckinLogLines()
+		if len(lines) == 0 {
+			log.Printf("[qodercn] checkin: 无账号或渠道忙")
+			return
+		}
+		for _, line := range lines {
+			log.Printf("[qodercn] checkin 摘要 %s", line)
+		}
+	}()
+	writeJSON(w, http.StatusOK, map[string]any{"started": true})
 }
 
 // ---------------------------------------------------------------------------

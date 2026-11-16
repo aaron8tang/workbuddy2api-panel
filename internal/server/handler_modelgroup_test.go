@@ -1,4 +1,4 @@
-package server
+﻿package server
 
 // 模型组路由测试：/{group}/v1/*（及 /v1/{group}/* 别名）的组解析、模型校验、
 // 默认模型按序选取、组内账号按序选号与"钉死不回落"语义。
@@ -16,11 +16,12 @@ import (
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/apichan"
 	cosypool "github.com/linguo2625469/workbuddy2api-panel/internal/cosy"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/modelgroup"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/qoder"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/qoderwork"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/qodercn"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/trae"
 	traeauth "github.com/linguo2625469/workbuddy2api-panel/internal/trae/auth"
 	traepool "github.com/linguo2625469/workbuddy2api-panel/internal/trae/pool"
@@ -460,7 +461,7 @@ func TestChatGroupDefaultExpiryOrderAcrossRealms(t *testing.T) {
 }
 
 // TestChatGroupQoderBoostWhenNoExpiring 用户规则第三层：主池与 trae 都无 24h 内
-// 到期积分时，qoder/qoderwork 条目优先使用（COSY 渠道积分无批次概念，不用就留着）；
+// 到期积分时，qoder/QoderCN 条目优先使用（COSY 渠道积分无批次概念，不用就留着）；
 // 两渠道都不可服务或主池/trae 有临期信号时，回到「谁先到期用谁」既有规则。
 func TestChatGroupQoderBoostWhenNoExpiring(t *testing.T) {
 	up := newRecordUpstream(t)
@@ -468,8 +469,8 @@ func TestChatGroupQoderBoostWhenNoExpiring(t *testing.T) {
 	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
 	groups := []modelgroup.Group{
 		// trae/cn 故意写在前：boost 生效时书写序必须让位于层键。
-		// qoderwork 写在 qoder 之后：层内两渠道按书写顺序。
-		{Name: "dev", Models: []string{"trae:glm-5.2", "cn:glm-5.2", "qoder:Qwen3.8-Flash", "qoderwork:qw-model"}},
+		// QoderCN 写在 qoder 之后：层内两渠道按书写顺序。
+		{Name: "dev", Models: []string{"trae:glm-5.2", "cn:glm-5.2", "qoder:Qwen3.8-Flash", "qodercn:qw-model"}},
 	}
 	tp := traepool.New("")
 	tp.Add(&traeauth.Auth{UID: "t1", AccessToken: "tat", ExpiresAt: 9999999999})
@@ -483,19 +484,19 @@ func TestChatGroupQoderBoostWhenNoExpiring(t *testing.T) {
 	qp := cosypool.NewPool("")
 	qp.Add(cosypool.NewAccount("q1", "qoder-a", cosypool.Fingerprint{}, &qoder.Cred{UID: "q1"}))
 	qw := qoder.New(qoder.Config{Pool: qp, Upstream: qoder.NewClient()})
-	// qoderwork 渠道：同样一个健康账号。
+	// QoderCN 渠道：同样一个健康账号。
 	qwp := cosypool.NewPool("")
-	qwp.Add(cosypool.NewAccount("qw1", "qoderwork-a", cosypool.Fingerprint{}, &qoderwork.Cred{UID: "qw1"}))
-	qww := qoderwork.New(qoderwork.Config{Pool: qwp, Upstream: qoderwork.NewClient()})
+	qwp.Add(cosypool.NewAccount("qw1", "QoderCN-a", cosypool.Fingerprint{}, &qodercn.Cred{UID: "qw1"}))
+	qww := qodercn.New(qodercn.Config{Pool: qwp, Upstream: qodercn.NewClient()})
 	reg := modelgroup.NewRegistry(groups)
-	h := NewHandler(Config{Pool: p, Upstream: up.up, ModelGroups: reg, Trae: gw, Qoder: qw, QoderWork: qww})
+	h := NewHandler(Config{Pool: p, Upstream: up.up, ModelGroups: reg, Trae: gw, Qoder: qw, QoderCN: qww})
 	g, ok := reg.Lookup("dev")
 	if !ok {
 		t.Fatal("group dev missing")
 	}
 
 	// 场景 1：主池/trae 均无临期 → qoder 条目 boosting 到最前（层内书写序：
-	// qoder 写在 qoderwork 之前）。
+	// qoder 写在 QoderCN 之前）。
 	if m, _ := h.groupDefaultModel(&g); m != "qoder:Qwen3.8-Flash" {
 		t.Fatalf("no expiring anywhere: default = %q, want qoder:Qwen3.8-Flash", m)
 	}
@@ -528,16 +529,16 @@ func TestChatGroupQoderBoostWhenNoExpiring(t *testing.T) {
 		t.Fatalf("boost back on: default = %q, want qoder:Qwen3.8-Flash", m)
 	}
 
-	// 场景 5：qoder 全冷却，但 qoderwork 仍健康 → 层 2 继续生效，
-	// 默认落到层内书写序下一个（qoderwork 条目）。
+	// 场景 5：qoder 全冷却，但 QoderCN 仍健康 → 层 2 继续生效，
+	// 默认落到层内书写序下一个（QoderCN 条目）。
 	for _, st := range qp.List() {
 		qp.Cooldown(st.UID, cosypool.CoolErr, time.Hour, "test cooling")
 	}
-	if m, _ := h.groupDefaultModel(&g); m != "qoderwork:qw-model" {
-		t.Fatalf("qoder cooling but qoderwork healthy: default = %q, want qoderwork:qw-model", m)
+	if m, _ := h.groupDefaultModel(&g); m != "qodercn:qw-model" {
+		t.Fatalf("qoder cooling but QoderCN healthy: default = %q, want qodercn:qw-model", m)
 	}
 
-	// 场景 6：qoderwork 也全冷却 → 两渠道均不可服务 → 层键恒平局 →
+	// 场景 6：QoderCN 也全冷却 → 两渠道均不可服务 → 层键恒平局 →
 	// 回落既有规则（倍率均未知，保持书写序 trae 在前）。
 	for _, st := range qwp.List() {
 		qwp.Cooldown(st.UID, cosypool.CoolErr, time.Hour, "test cooling")
@@ -653,6 +654,317 @@ func TestChatGroupDefaultModelByRate(t *testing.T) {
 	}
 	if wantIDs := []string{"deepseek-v4.1-flash", "hy3", "glm-5.3", "glm-5.2"}; !reflect.DeepEqual(ids, wantIDs) {
 		t.Fatalf("models order = %v, want %v", ids, wantIDs)
+	}
+}
+
+// TestChatGroupAPIEntries 组内 api: 条目（用户自配第三方 OpenAI 兼容渠道）：
+//  1. default：api 条目合成倍率 0（假上游无目录 → cn 倍率未知），api 排前 →
+//    整体分发进 apichan 子网关，主链路零出站；
+//  2. 客户端写裸名 "free-x"：命中白名单（BareOf 剥 api: 前缀）后归一化回
+//     条目原文 api:free-x 分发（组内「条目即渠道」语义）；
+//  3. 渠道停用：HasModel false → default 跳过 api 条目回落 cn（旁路主池
+//     ModelBlocked，只看渠道配置存在性）；
+//  4. 主池出现临期积分：谁先到期用谁压过 api 的合成倍率 0 → default 落 cn
+//    （api 无到期信号，免费兜底不抢先用权）。
+func TestChatGroupAPIEntries(t *testing.T) {
+	up := newRecordUpstream(t)
+	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
+	groups := []modelgroup.Group{
+		{Name: "dev", Models: []string{"cn:glm-5.2", "api:free-x"}},
+	}
+	// api 渠道假上游：记录出站 model，恒回合法 JSON chat.completion。
+	var mu sync.Mutex
+	var apiModels []string
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var peek struct {
+			Model string `json:"model"`
+		}
+		if raw, err := io.ReadAll(r.Body); err == nil {
+			_ = json.Unmarshal(raw, &peek)
+		}
+		mu.Lock()
+		apiModels = append(apiModels, peek.Model)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"1","object":"chat.completion","choices":[{"message":{"role":"assistant","content":"hi"}}]}`))
+	}))
+	defer apiSrv.Close()
+	enabled := true
+	h := NewHandler(Config{
+		Pool:        p,
+		Upstream:    up.up,
+		ModelGroups: modelgroup.NewRegistry(groups),
+		APIChan: apichan.NewRegistry([]apichan.Channel{
+			{ID: "c1", Name: "mock", BaseURL: apiSrv.URL, Model: "free-x", Enabled: &enabled},
+		}),
+	})
+
+	// 1) default → api 条目分发进 mock 渠道，出站 model 为裸名。
+	if rec := postChat(h, "/dev/v1/chat/completions", `{"messages":[]}`); rec.Code != http.StatusOK {
+		t.Fatalf("default: got %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	if len(apiModels) != 1 || apiModels[0] != "free-x" {
+		t.Fatalf("api outbound models = %v, want [free-x]", apiModels)
+	}
+	mu.Unlock()
+	if tokens, _, _ := up.snapshot(); len(tokens) != 0 {
+		t.Fatalf("main-pool outbound expected none, got %v", tokens)
+	}
+
+	// 2) 点名裸名 free-x → 白名单命中 + 归一化回 api:free-x → 仍分发 mock。
+	if rec := postChat(h, "/dev/v1/chat/completions", `{"model":"free-x","messages":[]}`); rec.Code != http.StatusOK {
+		t.Fatalf("named bare api model: got %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	if len(apiModels) != 2 || apiModels[1] != "free-x" {
+		t.Fatalf("api outbound models = %v, want second call free-x", apiModels)
+	}
+	mu.Unlock()
+
+	// 4) 主池临期积分（今夜 23:00）→ cn 先到期，default 落 cn 条目。
+	now := time.Now()
+	tonight := time.Date(now.Year(), now.Month(), now.Day(), 23, 0, 0, 0, now.Location())
+	if !tonight.After(now) {
+		tonight = tonight.AddDate(0, 0, 1)
+	}
+	p.SetCreditPackages("u1", []pool.PkgSnapshot{{Remain: 500, ExpireAt: tonight}})
+	p.SetCreditsDetailed("u1", 1000, 0, 0, tonight, 1000)
+	if rec := postChat(h, "/dev/v1/chat/completions", `{"messages":[]}`); rec.Code != http.StatusOK {
+		t.Fatalf("pool expiring: got %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	if len(apiModels) != 2 {
+		t.Fatalf("api outbound models = %v, want unchanged (default should pick cn when pool expiring)", apiModels)
+	}
+	mu.Unlock()
+	tokens, models, _ := up.snapshot()
+	if len(tokens) != 1 || len(models) != 1 || models[0] != "glm-5.2" {
+		t.Fatalf("main-pool outbound = %v models %v, want one call to glm-5.2", tokens, models)
+	}
+
+	// 3) 渠道停用：HasModel false → default 跳过 api 回落 cn 条目。
+	h2 := NewHandler(Config{
+		Pool:        p,
+		Upstream:    up.up,
+		ModelGroups: modelgroup.NewRegistry(groups),
+		APIChan: apichan.NewRegistry([]apichan.Channel{
+			{ID: "c1", Name: "mock", BaseURL: apiSrv.URL, Model: "free-x", Enabled: &[]bool{false}[0]},
+		}),
+	})
+	if rec := postChat(h2, "/dev/v1/chat/completions", `{"messages":[]}`); rec.Code != http.StatusOK {
+		t.Fatalf("disabled channel: got %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	if len(apiModels) != 2 {
+		t.Fatalf("api outbound models = %v, want unchanged (disabled channel skipped)", apiModels)
+	}
+	mu.Unlock()
+}
+
+// TestChatGroupAPITierDefault 组内 api 条目 default 按档位升序自动选模型：
+//  1. 组条目乱序写 pro/flash/lite，default 选 lite（不是书写顺序第一条 pro）；
+//  2. /{组}/v1/models 也按档位升序（lite 首位），data[0] 即 default 实际选中的模型；
+//  3. 显式点名 api:free-pro 严格按名命中（pro 失败即报错），绝不降级到 lite；
+//  4. lite 档全部渠道失败 → 自动升档 flash 成功（档内轮换/冷却语义不变）。
+func TestChatGroupAPITierDefault(t *testing.T) {
+	var mu sync.Mutex
+	hits := map[string]int{}
+	var outbound []string
+	mk := func(tag, model string, code int) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var peek struct {
+				Model string `json:"model"`
+			}
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &peek)
+			mu.Lock()
+			hits[tag]++
+			outbound = append(outbound, peek.Model)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			if code >= 400 {
+				w.WriteHeader(code)
+				_, _ = w.Write([]byte(`{"error":{"message":"boom"}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"id":"1","object":"chat.completion","choices":[{"message":{"role":"assistant","content":"hi"}}]}`))
+		}))
+	}
+	liteOK := mk("lite-ok", "free-lite", 200)
+	defer liteOK.Close()
+	flashBad := mk("flash-bad", "free-flash", 500)
+	defer flashBad.Close()
+	proBad := mk("pro-bad", "free-pro", 500)
+	defer proBad.Close()
+	liteBad := mk("lite-bad", "free-lite", 500)
+	defer liteBad.Close()
+	flashOK := mk("flash-ok", "free-flash", 200)
+	defer flashOK.Close()
+	proBad2 := mk("pro-bad2", "free-pro", 500)
+	defer proBad2.Close()
+
+	enabled := true
+	groups := []modelgroup.Group{
+		// 故意乱序：按书写顺序 default 会先选 pro，按档位才选 lite。
+		{Name: "dev", Models: []string{"api:free-pro", "api:free-flash", "api:free-lite"}},
+	}
+	up := newRecordUpstream(t)
+	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
+
+	h := NewHandler(Config{
+		Pool:        p,
+		Upstream:    up.up,
+		ModelGroups: modelgroup.NewRegistry(groups),
+		APIChan: apichan.NewRegistry([]apichan.Channel{
+			{ID: "l", Name: "lite", BaseURL: liteOK.URL, Model: "free-lite", Enabled: &enabled},
+			{ID: "f", Name: "flash", BaseURL: flashBad.URL, Model: "free-flash", Enabled: &enabled},
+			{ID: "p", Name: "pro", BaseURL: proBad.URL, Model: "free-pro", Enabled: &enabled},
+		}),
+	})
+
+	// 1) default → 档位最小 lite。
+	if rec := postChat(h, "/dev/v1/chat/completions", `{"model":"default","messages":[]}`); rec.Code != http.StatusOK {
+		t.Fatalf("default: got %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	if len(outbound) != 1 || outbound[0] != "free-lite" {
+		t.Fatalf("default outbound = %v, want [free-lite]", outbound)
+	}
+	if hits["lite-ok"] != 1 || hits["flash-bad"] != 0 || hits["pro-bad"] != 0 {
+		t.Fatalf("default hits lite=%d flash=%d pro=%d, want 1/0/0",
+			hits["lite-ok"], hits["flash-bad"], hits["pro-bad"])
+	}
+	mu.Unlock()
+	if tokens, _, _ := up.snapshot(); len(tokens) != 0 {
+		t.Fatalf("main-pool outbound expected none, got %v", tokens)
+	}
+
+	// 2) 组 /models 按档位升序（lite → flash → pro）。
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dev/v1/models", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/dev/v1/models: got %d (body: %s)", rec.Code, rec.Body.String())
+	}
+	var list struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatalf("decode models: %v", err)
+	}
+	ids := make([]string, 0, len(list.Data))
+	for _, d := range list.Data {
+		ids = append(ids, d.ID)
+	}
+	if want := []string{"api:free-lite", "api:free-flash", "api:free-pro"}; !reflect.DeepEqual(ids, want) {
+		t.Fatalf("group models = %v, want %v", ids, want)
+	}
+
+	// 3) 显式点名 api:free-pro：严格命中 pro（pro 坏 → 错误），不降级到 lite。
+	if rec := postChat(h, "/dev/v1/chat/completions", `{"model":"api:free-pro","messages":[]}`); rec.Code == http.StatusOK {
+		t.Fatalf("explicit api:free-pro unexpectedly succeeded (body: %s)", rec.Body.String())
+	}
+	mu.Lock()
+	if hits["pro-bad"] != 1 || hits["lite-ok"] != 1 {
+		t.Fatalf("explicit pro hits pro=%d lite=%d, want 1/1 (no downgrade)", hits["pro-bad"], hits["lite-ok"])
+	}
+	mu.Unlock()
+
+	// 4) lite 档全失败 → 升档 flash。
+	h2 := NewHandler(Config{
+		Pool:        p,
+		Upstream:    up.up,
+		ModelGroups: modelgroup.NewRegistry(groups),
+		APIChan: apichan.NewRegistry([]apichan.Channel{
+			{ID: "l", Name: "lite", BaseURL: liteBad.URL, Model: "free-lite", Enabled: &enabled},
+			{ID: "f", Name: "flash", BaseURL: flashOK.URL, Model: "free-flash", Enabled: &enabled},
+			{ID: "p", Name: "pro", BaseURL: proBad2.URL, Model: "free-pro", Enabled: &enabled},
+		}),
+	})
+	if rec := postChat(h2, "/dev/v1/chat/completions", `{"model":"default","messages":[]}`); rec.Code != http.StatusOK {
+		t.Fatalf("escalate: got %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	if n := len(outbound); n < 2 || outbound[n-2] != "free-lite" || outbound[n-1] != "free-flash" {
+		t.Fatalf("escalation outbound tail = %v, want ... free-lite → free-flash", outbound)
+	}
+	if hits["lite-bad"] != 1 || hits["flash-ok"] != 1 || hits["pro-bad2"] != 0 {
+		t.Fatalf("escalation hits lite=%d flash=%d pro=%d, want 1/1/0",
+			hits["lite-bad"], hits["flash-ok"], hits["pro-bad2"])
+	}
+	mu.Unlock()
+}
+
+// TestModelsGroupedAPIPrefixAware 组模型列表的前缀感知匹配：组条目 "api:glm-5.2"
+// 只能命中目录里的 api: 条目，不得连带命中 cn 域同名模型（BareOf 扩展剥 api: 后
+// 若仍按裸名判等就会串台）；反之 cn 条目也只命中 cn 目录条目。
+func TestModelsGroupedAPIPrefixAware(t *testing.T) {
+	resetModelsCache()
+	defer resetModelsCache()
+
+	// 假上游目录：cn 域有同名模型 glm-5.2（与 api 渠道模型同名，构造串台条件）。
+	const v3Config = `{"code":0,"data":{"models":[
+		{"id":"glm-5.2","name":"GLM-5.2","maxInputTokens":1000000,"maxOutputTokens":131000,"credits":"x0.79"}
+	],"modelPromotions":[]}}`
+	up := &upstream.Client{
+		ChatBaseCN:    "https://fake.example",
+		BillingBaseCN: "https://fake.example",
+		HTTP: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch {
+			case strings.HasSuffix(req.URL.Path, "/v3/config"):
+				return mgJSON(200, v3Config), nil
+			case strings.HasSuffix(req.URL.Path, "/console/enterprises/personal/models"):
+				return mgJSON(200, `{"code":0,"data":{"models":[],"agents":[]}}`), nil
+			}
+			return mgJSON(200, `{"code":0,"data":{"models":[],"agents":[]}}`), nil
+		})},
+	}
+	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
+	if _, err := up.FetchModels(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999}); err != nil {
+		t.Fatalf("seed model catalog: %v", err)
+	}
+	enabled := true
+	h := NewHandler(Config{
+		Pool:        p,
+		Upstream:    up,
+		ModelGroups: modelgroup.NewRegistry([]modelgroup.Group{
+			{Name: "free", Models: []string{"api:glm-5.2"}},
+			{Name: "main", Models: []string{"cn:glm-5.2"}},
+		}),
+		APIChan: apichan.NewRegistry([]apichan.Channel{
+			{ID: "c1", Name: "mock", BaseURL: "https://api.example.com/v1", Model: "glm-5.2", Enabled: &enabled},
+		}),
+	})
+
+	getIDs := func(group string) []string {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", "/"+group+"/v1/models", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("/%s/v1/models: got %d, want 200 (body: %s)", group, rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("/%s/v1/models decode: %v", group, err)
+		}
+		ids := make([]string, 0, len(out.Data))
+		for _, d := range out.Data {
+			ids = append(ids, d.ID)
+		}
+		return ids
+	}
+	// api 条目：只出 api: 条目，不串 cn 同名模型。
+	if got := getIDs("free"); !reflect.DeepEqual(got, []string{"api:glm-5.2"}) {
+		t.Fatalf("api group models = %v, want [api:glm-5.2] (no cn bleed)", got)
+	}
+	// cn 条目：只出 cn 目录条目，不串 api 渠道同名模型。
+	if got := getIDs("main"); !reflect.DeepEqual(got, []string{"cn:glm-5.2"}) {
+		t.Fatalf("cn group models = %v, want [cn:glm-5.2] (no api bleed)", got)
 	}
 }
 

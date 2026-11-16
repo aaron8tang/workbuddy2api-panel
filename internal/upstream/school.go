@@ -59,7 +59,12 @@ const mpReportPath = "/v2/report"
 const schoolOpenDayActivityID = "school_open_day_2026"
 
 // mpEventBase 小程序埋点公共指纹（appservice wQ()+Ao() 对齐）。
+// machineId 按 uid 稳定派生（2026-10-26）：此前全体账号共享一个硬编码 UUID——
+// 同一「设备」跑多号是最强的关联信号；派生口径同桌面端 accountHWProfile
+// （wb2a: 域盐 + uid），同账号跨重启恒定、账号间互异。os/osVersion/arch 同步
+// 画像化（真实 Win10/11 build），避免「N 台机器 OS 版本一模一样」的弱指纹。
 func mpEventBase(a *auth.Auth) map[string]any {
+	osVersion, _, _, _ := accountHWProfile(a.UID)
 	return map[string]any{
 		"timestamp":    time.Now().UnixMilli(),
 		"ideType":      "WorkBuddy_MP",
@@ -70,9 +75,9 @@ func mpEventBase(a *auth.Auth) map[string]any {
 		"ideName":      "wx_app_cloud",
 		"platform":     "mini_program",
 		"os":           "windows",
-		"osVersion":    "11",
+		"osVersion":    osVersion,
 		"arch":         "x64",
-		"machineId":    "0655736a-607f-4d9d-b430-58176ee9a090",
+		"machineId":    deriveID(a, "mpmachine"),
 		"timezone":     "Asia/Shanghai",
 		"userId":       a.UID,
 		"userNickname": a.Nickname,

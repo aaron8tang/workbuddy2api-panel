@@ -5,7 +5,10 @@ package codearts
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"sync"
 	"time"
@@ -19,18 +22,116 @@ type entry struct {
 	reason   string
 	disabled bool
 	errCount int
+	// lastCheckinDay 本地「今日已签」标记（"2006-01-02"，跨零点自然过期）。
+	// 活动签到成功/已领取均算；内存态（重启后下次签到即重新标记）。
+	lastCheckinDay string
 }
 
 // Pool 账号池（内部 Map；对外状态经 Status 视图）。
+// stateFp 非空时，冷却/禁用/「今日已签」等运行态持久化到该文件（原子写），
+// 重启不丢；空 = 纯内存模式（旧行为）。
 type Pool struct {
-	mu    sync.Mutex
-	byUID map[string]*entry
+	mu      sync.Mutex
+	byUID   map[string]*entry
+	stateFp string
 }
 
-// NewPool 构建账号池。
-func NewPool() *Pool { return &Pool{byUID: map[string]*entry{}} }
+// stateEntry state 文件单账号条目：只存运行态（凭证本体在 auths/codearts-*.json，
+// 这里不冗余）。Until 用指针实现真 omitempty（time.Time 零值会被 encoding/json
+// 落成 "0001-01-01T00:00:00Z" 噪音键）。
+type stateEntry struct {
+	Cooling  bool       `json:"cooling,omitempty"`
+	Until    *time.Time `json:"until,omitempty"`
+	Reason   string     `json:"reason,omitempty"`
+	Disabled bool       `json:"disabled,omitempty"`
+	ErrCount int        `json:"err_count,omitempty"`
+	// LastCheckinDay 本地「今日已签」标记（"2006-01-02"），跨零点自然过期。
+	LastCheckinDay string `json:"last_checkin_day,omitempty"`
+}
+
+type stateFile struct {
+	Accounts map[string]stateEntry `json:"accounts"`
+}
+
+// NewPool 构建账号池；stateFp 非空时尝试加载历史运行态（按 UID 匹配，
+// 凭证加载后由 SyncToDir 对齐）。
+func NewPool(stateFp string) *Pool {
+	p := &Pool{byUID: map[string]*entry{}, stateFp: stateFp}
+	if stateFp != "" {
+		p.load()
+	}
+	return p
+}
+
+// load 从 state 文件恢复运行态。只兜住文件缺失/损坏（静默回落内存模式）：
+// 状态丢失无害（冷却会重算、已签下次签到重标记），不值得 fail fast。
+func (p *Pool) load() {
+	raw, err := os.ReadFile(p.stateFp)
+	if err != nil {
+		return
+	}
+	var sf stateFile
+	if json.Unmarshal(raw, &sf) != nil {
+		return
+	}
+	for uid, s := range sf.Accounts {
+		var until time.Time
+		if s.Until != nil {
+			until = *s.Until
+		}
+		p.byUID[uid] = &entry{
+			cred:           &Credential{}, // placeholder；SyncToDir 会换成真实凭证
+			cooling:        s.Cooling,
+			until:          until,
+			reason:         s.Reason,
+			disabled:       s.Disabled,
+			errCount:       s.ErrCount,
+			lastCheckinDay: s.LastCheckinDay,
+		}
+	}
+}
+
+// saveLocked 原子写 state 文件（调用方必须已持 p.mu）。
+// 全账号空状态时不落盘清空——保留旧文件等下次有状态时覆盖，避免无意义写。
+func (p *Pool) saveLocked() {
+	if p.stateFp == "" {
+		return
+	}
+	sf := stateFile{Accounts: make(map[string]stateEntry, len(p.byUID))}
+	for uid, e := range p.byUID {
+		se := stateEntry{
+			Cooling:        !e.until.IsZero(),
+			Reason:         e.reason,
+			Disabled:       e.disabled,
+			ErrCount:       e.errCount,
+			LastCheckinDay: e.lastCheckinDay,
+		}
+		if !e.until.IsZero() {
+			u := e.until
+			se.Until = &u
+		}
+		sf.Accounts[uid] = se
+	}
+	raw, err := json.MarshalIndent(sf, "", "  ")
+	if err != nil {
+		return
+	}
+	if dir := filepath.Dir(p.stateFp); dir != "" && dir != "." {
+		_ = os.MkdirAll(dir, 0o755)
+	}
+	tmp := p.stateFp + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, p.stateFp)
+}
 
 // SyncToDir 对齐目录：新账号加入、消失的剔除（冷却/禁用状态按 UID 保留）。
+//
+// 只用于「启动加载 / 目录全量重载」这类**知道完整账号集合**的场景。单账号
+// 新增必须走 Upsert——把单元素切片喂给本函数等于宣告「池里只该有这个号」，
+// 会把其余账号全部删掉（2026-10-26 实案：新增一个 CodeArts 账号，原有账号
+// 从面板消失；磁盘文件都还在，重启后才会回来）。
 func (p *Pool) SyncToDir(creds []*Credential) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -51,11 +152,27 @@ func (p *Pool) SyncToDir(creds []*Credential) {
 	}
 }
 
+// Upsert 新增或更新单个账号（只增不删，其余账号原样保留）。
+// 单账号新增/换凭证的唯一入口——见 SyncToDir 的注释说明为什么不能用它。
+func (p *Pool) Upsert(cr *Credential) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	uid := cr.SafeUID()
+	if e, ok := p.byUID[uid]; ok {
+		e.cred = cr
+		return
+	}
+	p.byUID[uid] = &entry{cred: cr}
+}
+
 // Remove 移除账号。
 func (p *Pool) Remove(uid string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	delete(p.byUID, uid)
+	if _, ok := p.byUID[uid]; ok {
+		delete(p.byUID, uid)
+		p.saveLocked()
+	}
 }
 
 // Get 取账号凭据（未找到 nil）。
@@ -86,6 +203,8 @@ func (e *entry) healthy(now time.Time) bool {
 }
 
 // Pick 取一个健康账号（跳过 tried；连败计数低者优先）。
+// 凭证无效的条目（如 state 恢复后尚未被 SyncToDir 对上的 placeholder）跳过，
+// 与各调用方的 Valid() 防御双保险。
 func (p *Pool) Pick(tried map[string]bool) (string, *Credential) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -96,7 +215,7 @@ func (p *Pool) Pick(tried map[string]bool) (string, *Credential) {
 		if tried != nil && tried[uid] {
 			continue
 		}
-		if !e.healthy(now) {
+		if !e.healthy(now) || !e.cred.Valid() {
 			continue
 		}
 		if best == nil || e.errCount < best.errCount {
@@ -117,6 +236,7 @@ func (p *Pool) Cooldown(uid string, d time.Duration, reason string) {
 		e.until = time.Now().Add(d)
 		e.reason = reason
 		e.errCount = 0
+		p.saveLocked()
 	}
 }
 
@@ -127,6 +247,7 @@ func (p *Pool) Disable(uid, reason string) {
 	if e, ok := p.byUID[uid]; ok {
 		e.disabled = true
 		e.reason = reason
+		p.saveLocked()
 	}
 }
 
@@ -139,6 +260,7 @@ func (p *Pool) Enable(uid string) {
 		e.reason = ""
 		e.errCount = 0
 		e.until = time.Time{}
+		p.saveLocked()
 	}
 }
 
@@ -150,6 +272,7 @@ func (p *Pool) ClearCooldown(uid string) {
 		e.until = time.Time{}
 		e.reason = ""
 		e.errCount = 0
+		p.saveLocked()
 	}
 }
 
@@ -164,6 +287,7 @@ func (p *Pool) NoteError(uid string, threshold int, d time.Duration) {
 			e.reason = "consecutive errors"
 			e.errCount = 0
 		}
+		p.saveLocked()
 	}
 }
 
@@ -173,6 +297,17 @@ func (p *Pool) NoteSuccess(uid string) {
 	defer p.mu.Unlock()
 	if e, ok := p.byUID[uid]; ok {
 		e.errCount = 0
+	}
+}
+
+// NoteCheckinDone 标记账号今日已签到（活动领取成功与「今日已领」幂等均算）。
+// 记录本地日期，跨零点自然过期；不触碰冷却/禁用（域正交）。面板「已签」数据源。
+func (p *Pool) NoteCheckinDone(uid string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e, ok := p.byUID[uid]; ok {
+		e.lastCheckinDay = time.Now().Format("2006-01-02")
+		p.saveLocked()
 	}
 }
 
@@ -189,6 +324,8 @@ type Status struct {
 	HasRefresh bool   `json:"has_refresh"`
 	// ExpiresAtMs 控制面临期（毫秒；0 = 未知/解析失败）。
 	ExpiresAtMs int64 `json:"expires_at_ms,omitempty"`
+	// CheckinDone 本地今日已签到（活动领取成功/已领取均算；跨零点自然过期）。
+	CheckinDone bool `json:"checkin_done,omitempty"`
 }
 
 // List 全部账号状态。
@@ -216,6 +353,7 @@ func (p *Pool) List() []Status {
 		if ms, ok := e.cred.ExpiresAtMs(); ok {
 			st.ExpiresAtMs = ms
 		}
+		st.CheckinDone = e.lastCheckinDay == now.Format("2006-01-02")
 		out = append(out, st)
 	}
 	return out
@@ -302,9 +440,9 @@ type sessionGate struct {
 
 // SessionHandle 一次在途会话（idle 注销由调用方完成）。
 type SessionHandle struct {
-	g    *sessionGate
-	key  string
-	id   string
+	g   *sessionGate
+	key string
+	id  string
 }
 
 func (g *sessionGate) acquire(baseURL, identity string) (*SessionHandle, error) {

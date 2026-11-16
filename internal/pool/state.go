@@ -225,40 +225,7 @@ func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
 	if !ok {
 		return
 	}
-	if credit > 0 {
-		// 小数累积扣减：上游单笔扣费常为 0.2~0.4 credit，按笔取整会吞成 0，
-		// 本地快照（credits/到期批次/pkgs）永不递减，快过期积分打空后仍被持续
-		// 选中。累积到 ≥1 才按整数扣；权威余额写入点重置 creditFrac 防双扣。
-		e.creditFrac += credit
-		d := int64(math.Floor(e.creditFrac))
-		if d >= 1 {
-			e.creditFrac -= float64(d)
-			if d > e.credits {
-				d = e.credits // 钳 0：扣穿（对账延迟/消费早于记账）不产生负余额
-			}
-			if d > 0 {
-				e.credits -= d
-				if e.creditsExpiring > 0 {
-					if d > e.creditsExpiring {
-						e.creditsExpiring = 0
-					} else {
-						e.creditsExpiring -= d
-					}
-				}
-				if e.creditsEarliestRemaining > 0 {
-					if d >= e.creditsEarliestRemaining {
-						e.creditsEarliestRemaining = 0
-						e.creditsEarliestExpiry = time.Time{}
-					} else {
-						e.creditsEarliestRemaining -= d
-					}
-				}
-				// 包快照 FEFO 实时扣减：从最早失效的包逐包扣，让 24h/48h 到期窗口随消耗
-				// 实时收敛（否则快照里的到期批次要等每日拉取才更新，展示口径脱节）。
-				consumePkgsLocked(e, d)
-			}
-		}
-	}
+	p.deductCreditLocked(e, credit)
 	if e.modelCost == nil {
 		e.modelCost = make(map[string]modelCostEntry)
 	}
@@ -279,6 +246,102 @@ func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
 		}
 	}
 	p.dirty.Store(true) // 账本已持久化：写入口统一置脏
+}
+
+// deductCreditLocked 把一笔消耗量（credit，非余额）从内存快照实时扣减：
+// credits / 快过期聚合快照 / 最早到期批次 / 包明细 FEFO。调用方必须已持有 p.mu。
+// 小数累积：上游单笔扣费常为 0.2~0.4 credit，按笔取整会吞成 0，本地快照
+// （credits/到期批次/pkgs）永不递减，快过期积分打空后仍被持续选中；累积到
+// ≥1 才按整数扣。权威余额写入点（SetCredits/SetCreditsDetailed）重置
+// creditFrac 防双扣。钳 0：扣穿（对账延迟/消费早于记账）不产生负余额。
+func (p *Pool) deductCreditLocked(e *entry, credit float64) {
+	if credit <= 0 {
+		return
+	}
+	e.creditFrac += credit
+	d := int64(math.Floor(e.creditFrac))
+	if d < 1 {
+		return
+	}
+	e.creditFrac -= float64(d)
+	if d > e.credits {
+		d = e.credits
+	}
+	if d <= 0 {
+		return
+	}
+	e.credits -= d
+	if e.creditsExpiring > 0 {
+		if d > e.creditsExpiring {
+			e.creditsExpiring = 0
+		} else {
+			e.creditsExpiring -= d
+		}
+	}
+	if e.creditsEarliestRemaining > 0 {
+		if d >= e.creditsEarliestRemaining {
+			e.creditsEarliestRemaining = 0
+			e.creditsEarliestExpiry = time.Time{}
+		} else {
+			e.creditsEarliestRemaining -= d
+		}
+	}
+	// 包快照 FEFO 实时扣减：从最早失效的包逐包扣，让 24h/48h 到期窗口随消耗
+	// 实时收敛（否则快照里的到期批次要等每日拉取才更新，展示口径脱节）。
+	consumePkgsLocked(e, d)
+}
+
+// EstimateModelCost 对「上游没回 usage.credit」的成功请求做估算扣减：按成本
+// 账本的实测单价（本号观测优先，回退池级共享）折算本次消耗量 per1k×tokens/1000，
+// 只扣内存余额、不写账本——账本只认真金实扣，估算值写回去会自我强化。
+// 无观测、观测为免费（per1k≤0）或参数非法时不扣（不编造）：「无观测的收费
+// 模型」风险已由 floorBlockedForRealmModel 的目录倍率兜底承接，这里宁缺毋滥。
+// 用途：余额后台刷新间隔调大（如 240min）后，让轮换调度用的内存余额在两次
+// 权威刷新之间仍随消耗收敛。返回估算消耗与是否实际扣减。
+func (p *Pool) EstimateModelCost(uid, model string, tokens int) (float64, bool) {
+	if uid == "" || model == "" || tokens <= 0 {
+		return 0, false
+	}
+	now := time.Now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[uid]
+	if !ok {
+		return 0, false
+	}
+	mc, ok := e.modelCostOf(model, now)
+	if !ok {
+		mc, ok = p.sharedModelCost(model, now)
+	}
+	if !ok || mc.CostPer1k <= 0 {
+		return 0, false
+	}
+	est := mc.CostPer1k * float64(tokens) / 1000
+	before := e.credits
+	p.deductCreditLocked(e, est)
+	if e.credits != before {
+		p.dirty.Store(true)
+	}
+	return est, e.credits != before
+}
+
+// DeductCredit 按上游回传的真实消耗量（credit）直接扣减内存余额，用于**没有
+// token 计量**的调用（图像生成：上游 usage 只有 credit，无 token 数，无法走
+// NoteModelCost 的 per1k 单价折算）。扣减口径与 chat 一致（deductCreditLocked：
+// 小数累积、钳 0、FEFO 扣包明细），但不写成本账本——账本按 token 单价口径，
+// 图像按张计价，两套口径混写会污染 chat 的 per1k 观测。
+func (p *Pool) DeductCredit(uid string, credit float64) {
+	if uid == "" || credit <= 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[uid]
+	if !ok {
+		return
+	}
+	p.deductCreditLocked(e, credit)
+	p.dirty.Store(true)
 }
 
 // RecordTokenUsage 记录一次实际发起的聊天账号尝试及上游返回的 usage 增量。

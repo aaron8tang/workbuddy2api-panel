@@ -1,4 +1,4 @@
-// body.go 构造千问办公 agent_chat_generation 请求体。
+﻿// body.go 构造千问办公 agent_chat_generation 请求体。
 // 与 qoderwork 同族（同一 CLI 代码库），差异：
 //   - session_type 从 Profile 取（qodercli，CN CLI 口径）
 //   - aliyun_user_type：千问办公 JWT 身份无账号类别，不发该字段
@@ -49,10 +49,7 @@ func BuildAgentBody(openaiMessages []map[string]any, modelKey string, clientTool
 	newUUID := cosy.UUID()
 
 	isReasoning := IsReasoningModel(modelKey)
-	modelConfig := map[string]any{"key": modelKey, "is_reasoning": isReasoning}
-	if isReasoning {
-		modelConfig["source"] = "system"
-	}
+	modelConfig := map[string]any{"key": modelKey, "source": "system"}
 
 	base := map[string]any{
 		"request_id":     newUUID,
@@ -84,6 +81,16 @@ func BuildAgentBody(openaiMessages []map[string]any, modelKey string, clientTool
 			"name":     truncateRunes(prompt, 30),
 		},
 	}
+
+	// gateway 体系（qwenwork）chat 走 qwork 场景：body 需 version + business 完整块
+	// （对齐客户端 host-direct buildHostDirectAgentChatRequest；缺 version 时上游
+	// "Model catalog unavailable"）。
+	base["version"] = cosy.ProfileQwenWork().CosyVersion
+	base["business"].(map[string]any)["product"] = "qoder_work"
+	base["business"].(map[string]any)["version"] = cosy.ProfileQwenWork().CosyVersion
+	base["business"].(map[string]any)["type"] = "agent"
+	base["business"].(map[string]any)["stage"] = "processing"
+	base["business"].(map[string]any)["sub_task"] = "FREE_INPUT"
 
 	if len(clientTools) > 0 {
 		base["tools"] = clientTools

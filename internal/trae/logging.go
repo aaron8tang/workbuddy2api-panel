@@ -21,6 +21,14 @@ import (
 // chatSeq 进程级请求序号。
 var chatSeq atomic.Int64
 
+// chatLogOut 表格行输出目标。生产默认 os.Stdout；main 启动期经 SetChatLogOutput
+// 注入 MultiWriter，把每行镜像进 /panel/api/logs 的环形缓冲（面板「运行日志」），
+// stdout 行为不变。需在开始服务前调用一次（无并发竞争窗口）。
+var chatLogOut io.Writer = os.Stdout
+
+// SetChatLogOutput 替换 trae 表格行输出目标（仅 main 启动期调用一次）。
+func SetChatLogOutput(w io.Writer) { chatLogOut = w }
+
 // chatStat 单个 chat 请求的日志统计；handler 挂 defer，请求出口后落一行。
 type chatStat struct {
 	start  time.Time
@@ -225,6 +233,11 @@ var soloKnownFields = map[string]bool{
 	"stop": true, "seed": true, "reasoning_effort": true,
 	"reasoning": true, "thinking": true,
 	"stream_options": true,
+	// enable_thinking：新版 WorkBuddy CLI 每个请求都带（true/false 两种形态）。
+	// SOLO 上游 Go struct 不认该字段，出站白名单（payload.go soloAllowedFields）
+	// 会剔除——上游永远看不到，也从未因此报错。诊断白名单必须放行，否则每个
+	// 请求刷一条 "unexpected body field" 噪音（2026-10-31 实测 3 小时 177 条）。
+	"enable_thinking": true,
 }
 
 // logRequestBodyProfile 打印一行请求体画像（定位上游 3004 类拒绝由何种请求
@@ -320,7 +333,7 @@ func logChatRow(ttfb, total time.Duration, model, mode, uid, nick string, status
 	if ttfb > 0 {
 		ttfbMS = fmt.Sprintf("%dms", ttfb.Milliseconds())
 	}
-	fmt.Fprintf(os.Stdout, "| trae #%03d | %s | %s | %s | %d | acct=%s | TTFB=%s | tok=%s | %stok/s | total=%.1fs |\n",
+	fmt.Fprintf(chatLogOut, "| trae #%03d | %s | %s | %s | %d | acct=%s | TTFB=%s | tok=%s | %stok/s | total=%.1fs |\n",
 		seq,
 		time.Now().Format("15:04:05"),
 		model,

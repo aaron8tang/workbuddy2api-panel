@@ -515,6 +515,8 @@ type AccountSummary struct {
 	MachineID   string            `json:"machine_id,omitempty"` // 前 8 位（脱敏）
 	DeviceID    string            `json:"device_id,omitempty"`  // 前 8 位（脱敏）
 	HasAuth     bool               `json:"has_auth"`
+	// CheckinDone 本地今日已签到（签到成功/上游已签到幂等均算；跨零点自然过期）。
+	CheckinDone bool `json:"checkin_done,omitempty"`
 }
 
 // PoolAccountOrder 返回当前手工使用顺序（面板 traeStatus 透出给前端）。
@@ -540,6 +542,7 @@ func (g *Gateway) Accounts() []AccountSummary {
 			ErrCount: s.ErrCount,
 
 			CreditExpiresAt: s.EarliestCreditExpiry,
+			CheckinDone:     s.CheckinDone,
 		}
 		if len(s.CreditPacks) > 0 {
 			// 有明细快照 → 原样透出（前端区分「0 = 明细存在但窗口内无到期」与
@@ -906,10 +909,38 @@ func (g *Gateway) noteCreditExpiry(uid string, packs []upstream.EntPack) {
 	g.cfg.Pool.SetCreditExpiry(uid, earliest, snapshot)
 }
 
+// CheckinOneHandler POST /panel/api/trae/accounts/{uid}/checkin：单账号立即签到
+// （面板每账号「签到」按钮）。单次上游调用，同步返回结果；调度器批量闸门占用时
+// 返回 409（面板提示稍后重试），不与批量任务同刻打同一账号。
+func (g *Gateway) CheckinOneHandler(w http.ResponseWriter, r *http.Request) {
+	if g.sched == nil {
+		writeOpenAIError(w, http.StatusServiceUnavailable, "no_scheduler", "trae scheduler not running")
+		return
+	}
+	uid := r.PathValue("uid")
+	out, ok := g.sched.CheckinOne(uid)
+	if !ok {
+		writeOpenAIError(w, http.StatusNotFound, "not_found", "no auth for uid")
+		return
+	}
+	if out.Busy {
+		writeOpenAIError(w, http.StatusConflict, "busy", "渠道批量任务执行中，请稍后再试")
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
 // CheckinHandler POST /panel/api/trae/checkin：立即全量签到（调度器同路径）。
+// 2026-10-26 忙时改 409 回显：原先无条件 200「已发起」，闸门拒绝只落运行日志；
+// 现在把「正在执行什么 + 结束后要不要重新手动触发」直接回给面板。
 func (g *Gateway) CheckinHandler(w http.ResponseWriter, r *http.Request) {
 	if g.sched == nil {
 		writeOpenAIError(w, http.StatusServiceUnavailable, "no_scheduler", "trae scheduler not running")
+		return
+	}
+	if busy, note := g.sched.CheckinBusy(); busy {
+		log.Printf("[trae] panel: 手动全量签到跳过：批量任务执行中")
+		writeOpenAIError(w, http.StatusConflict, "busy", "签到未发起（闸门互斥）："+note)
 		return
 	}
 	go g.sched.RunCheckinNow()

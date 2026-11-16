@@ -69,6 +69,8 @@ type Status struct {
 	// CreditPacks 权益包到期明细（面板「24h/48h 到期」列数据源）：每包
 	// 到期时刻（Unix 秒）+ 剩余积分。随积分刷新更新并持久化；空 = 未刷新过。
 	CreditPacks []CreditPack `json:"credit_packs,omitempty"`
+	// CheckinDone 本地今日已签到（签到成功或上游「已签到」幂等均算；跨零点自然过期）。
+	CheckinDone bool `json:"checkin_done,omitempty"`
 }
 
 // CreditPack 单个权益包的到期明细快照（面板窗口到期量统计用）。
@@ -94,6 +96,9 @@ type entry struct {
 	checkinGen        int       // 签到设备轮换代数（9074 限流时 +1，上游从不清零）
 	checkinRetryAfter time.Time // 9074 退避截止（wall-clock，重启不丢）
 	checkinRetryCount int       // 9074 累计次数（决定退避增长；成功/已签到清零）
+	// lastCheckinDay 本地「今日已签」标记（"2006-01-02"，跨零点自然过期）。
+	// 签到成功与上游「已签到」幂等均算；面板账号行按钮据此显示「已签」。
+	lastCheckinDay string
 
 	// 运行态在途租约与三因子统计
 	inFlight     int
@@ -167,6 +172,8 @@ type stateEntry struct {
 	CreditExpiry int64 `json:"credit_expiry,omitempty"`
 	// CreditPacks 权益包到期明细快照（面板 24h/48h 到期列数据源），重启不丢。
 	CreditPacks []CreditPack `json:"credit_packs,omitempty"`
+	// LastCheckinDay 本地「今日已签」标记（"2006-01-02"），跨零点自然过期；重启不丢。
+	LastCheckinDay string `json:"last_checkin_day,omitempty"`
 	// AccountOrder 每账号在 trae 池手工使用顺序中的名次（1 起，0 = 未排序）。
 	// 挂在每个账号上持久化，比全局数组对 state.json 的 map 结构更自然。
 	AccountOrder int `json:"account_order,omitempty"`
@@ -1030,6 +1037,23 @@ func (p *Pool) SetCheckinRetryAfterForTest(uid string, t time.Time) {
 	}
 }
 
+// NoteCheckinDone 标记账号今日已签到（签到成功与上游「已签到」幂等均算）。
+// 记录本地日期，跨零点自然过期；不触碰冷却/禁用/退避状态（域正交）。
+// 语义与主池 pool.NoteCheckinDone 一致——面板「已签」按钮的数据源。
+func (p *Pool) NoteCheckinDone(uid string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[uid]
+	if !ok {
+		return
+	}
+	day := time.Now().Format("2006-01-02")
+	if e.lastCheckinDay != day {
+		e.lastCheckinDay = day
+		p.saveLocked()
+	}
+}
+
 // Status 查询单账号状态。
 func (p *Pool) Status(uid string) (Status, bool) {
 	p.mu.RLock()
@@ -1095,6 +1119,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 
 		EarliestCreditExpiry: e.creditExpiry,
 		CreditPacks:          e.creditPacks,
+		CheckinDone:          e.lastCheckinDay == now.Format("2006-01-02"),
 	}
 }
 
@@ -1142,6 +1167,7 @@ func (p *Pool) load() {
 			checkinRetryCount: s.CheckinRetryCount,
 			creditExpiry:      s.CreditExpiry,
 			creditPacks:       s.CreditPacks,
+			lastCheckinDay:    s.LastCheckinDay,
 			orderRank:         s.AccountOrder,
 		}
 	}
@@ -1168,6 +1194,7 @@ func (p *Pool) saveLocked() {
 			CheckinRetryCount: e.checkinRetryCount,
 			CreditExpiry:      e.creditExpiry,
 			CreditPacks:       e.creditPacks,
+			LastCheckinDay:    e.lastCheckinDay,
 			AccountOrder:      e.orderRank,
 		}
 		if e.workCredits > 0 {

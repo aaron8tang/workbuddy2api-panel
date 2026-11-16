@@ -24,7 +24,7 @@ var appJS []byte
 
 // appETag 静态资源内容指纹（启动时算一次）：升级二进制后内容必变，浏览器
 // 协商缓存立即拿到新脚本——没有它，改了 app.js 用户侧可能永远停在旧缓存
-//（此前 chips 正则升级后用户看不到新渠道模型就是这个问题）。
+// （此前 chips 正则升级后用户看不到新渠道模型就是这个问题）。
 var appETag = `"` + etagOf(appJS) + `"`
 var htmlETag = `"` + etagOf(indexHTML) + `"`
 

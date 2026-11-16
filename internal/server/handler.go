@@ -19,9 +19,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/linguo2625469/workbuddy2api-panel/internal/apichan"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/autoclaw"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/codearts"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/doubao"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/httpauth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/livecfg"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
@@ -31,7 +33,8 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/prompt"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/promptcache"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/qoder"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/qoderwork"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/qodercn"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/loomy"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/qwenwork"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/reqlog"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/session"
@@ -92,21 +95,33 @@ type Config struct {
 	// /v1/models 不追加 trae 条目，/healthz 不含 trae 分档——主链路零回归。
 	Trae *trae.Gateway
 
-	// Qoder / QoderWork / QwenWork COSY 协议族三渠道门面（可选；nil = 渠道关闭）。
-	// 语义同 Trae："qoder:"/"qoderwork:"/"qwenwork:" 前缀模型名分发到对应子系统，
+	// Qoder / QoderCN / QwenWork COSY 协议族三渠道门面（可选；nil = 渠道关闭）。
+	// 语义同 Trae："qoder:"/"qodercn:"/"qwenwork:" 前缀模型名分发到对应子系统，
 	// nil 时前缀不被识别（恒走主链路 404/400），/v1/models 不追加条目。
-	Qoder     *qoder.Gateway
-	QoderWork *qoderwork.Gateway
-	QwenWork  *qwenwork.Gateway
+	Qoder    *qoder.Gateway
+	QoderCN  *qodercn.Gateway
+	QwenWork *qwenwork.Gateway
+
+	// Loomy 讯飞 Loomy 渠道门面（可选；nil = 渠道关闭）。"loomy:" 前缀模型名
+	// 分发到 Loomy（loomyad.xunfei.cn OpenAI 兼容，session token 认证）。
+	Loomy *loomy.Gateway
 
 	// CodeArts / OfficeAce 华为云两渠道门面（可选；nil = 渠道关闭）。
 	// 语义同 Trae："codearts:"/"officeace:" 前缀模型名分发到对应子系统。
 	CodeArts  *codearts.Gateway
 	OfficeAce *officeace.Gateway
 
+	// Doubao 豆包工作渠道门面（可选；nil = 渠道关闭）。
+	// "doubao:" 前缀模型名分发到豆包（www.doubao.com samantha API）。
+	Doubao *doubao.Gateway
+
 	// AutoClaw 智谱 autoglm 渠道门面（可选；nil = 渠道关闭）。
 	// 语义同 Trae："autoclaw:" 前缀模型名分发到对应子系统。
 	AutoClaw *autoclaw.Gateway
+
+	// APIChan 用户自添加的通用 OpenAI 兼容第三方渠道注册表（可选；nil = 渠道关闭）。
+	// "api:" 前缀模型名分发到 apichan（多渠道失败轮换 + 冷却，见 internal/apichan）。
+	APIChan *apichan.Registry
 
 	// Failover 跨渠道失败转移配置（见 failover.go）。零值 = 关闭（老行为：
 	// 渠道内轮转失败即透传）。装配期由 cmd/server 用 SetFailover 注入。
@@ -194,7 +209,15 @@ func NewHandler(cfg Config) *Handler {
 	}
 	h := &Handler{cfg: cfg, mux: http.NewServeMux()}
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletionsMain))
+	// 联网搜索（Anthropic Messages 兼容形态，见 messages.go）。路径刻意不占用
+	// /v1/messages——那是 Anthropic 模型对话的标准路径，留给未来的 chat 转发。
+	h.mux.HandleFunc("POST /v1/search/messages", h.withAuth(h.messages))
 	h.mux.HandleFunc("GET /v1/models", h.withAuth(h.models))
+	// 图像生成（OpenAI 兼容形态）：/v1/images/generations 文生图、/v1/images/edits 图生图。
+	// 模型组的组内形态由下方 groupDispatch 统一派发（/{group}/v1/images/* 与
+	// /v1/{group}/images/* 两形态）。
+	h.mux.HandleFunc("POST /v1/images/generations", h.withAuth(h.imagesMain))
+	h.mux.HandleFunc("POST /v1/images/edits", h.withAuth(h.imagesMain))
 	h.mux.HandleFunc("GET /status", h.withAuth(h.status))
 	h.mux.HandleFunc("GET /healthz", h.healthz)
 	// 模型组路由：不能用 ServeMux 通配段（/{group}/v1/... 与 /v1/{group}/... 两
@@ -229,6 +252,21 @@ func (h *Handler) groupDispatch(w http.ResponseWriter, r *http.Request) {
 		// /v1/{group}/models（别名形态）
 		name = strings.TrimSuffix(strings.TrimPrefix(p, "/v1/"), "/models")
 	}
+	// 图像端点（generations / edits）两种形态：/{group}/v1/images/* 与 /v1/{group}/images/*。
+	if name == "" && r.Method == http.MethodPost {
+		for _, suf := range imageSuffixes {
+			if !strings.HasSuffix(p, suf) {
+				continue
+			}
+			rest := strings.TrimSuffix(p, suf)
+			switch {
+			case strings.HasSuffix(rest, "/v1"):
+				name = strings.TrimPrefix(strings.TrimSuffix(rest, "/v1"), "/")
+			case strings.HasPrefix(rest, "/v1/"):
+				name = strings.TrimPrefix(rest, "/v1/")
+			}
+		}
+	}
 	// 空段 / 多段（如 /a/b/v1/...）/ 恰为既有路径段 → 非模型组请求，普通 404。
 	if name == "" || strings.Contains(name, "/") || name == "v1" || name == "models" || name == "chat" {
 		writeOpenAIError(w, http.StatusNotFound, "not_found", "unknown endpoint: "+r.Method+" "+p)
@@ -239,12 +277,22 @@ func (h *Handler) groupDispatch(w http.ResponseWriter, r *http.Request) {
 		h.withAuth(h.modelsGrouped)(w, r)
 		return
 	}
+	if isImagesPath(p) {
+		h.withAuth(h.imagesGroup)(w, r)
+		return
+	}
 	h.withAuth(h.chatCompletionsGroup)(w, r)
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if h.cfg.RequestLog != nil && r.Method == http.MethodPost && isChatCompletionsPath(r.URL.Path) {
-		trace := &requestTrace{id: reqlog.NewRequestID(), start: time.Now()}
+	if h.cfg.RequestLog != nil && r.Method == http.MethodPost &&
+		(isChatCompletionsPath(r.URL.Path) || isSearchPath(r.URL.Path) || isImagesPath(r.URL.Path)) {
+		trace := &requestTrace{id: reqlog.NewRequestID(), start: time.Now(), path: r.URL.Path}
+		if isSearchPath(r.URL.Path) {
+			// 搜索不是模型调用，但面板「模型」列空着无法区分这类流量；
+			// 用产品名标注（与 chat 的 model 字段并列展示）。
+			trace.model = searchToolLabel
+		}
 		if h.loadLive().RecordClientInfo {
 			trace.captureClientInfo(r)
 		}
@@ -291,11 +339,14 @@ func (h *Handler) healthz(w http.ResponseWriter, r *http.Request) {
 		"global":    h.cfg.Pool.ServableForRealm("global"),
 		"trae":      h.cfg.Trae != nil && h.cfg.Trae.Servable(),
 		"qoder":     h.cfg.Qoder != nil && h.cfg.Qoder.Servable(),
-		"qoderwork": h.cfg.QoderWork != nil && h.cfg.QoderWork.Servable(),
+		"qodercn":   h.cfg.QoderCN != nil && h.cfg.QoderCN.Servable(),
 		"qwenwork":  h.cfg.QwenWork != nil && h.cfg.QwenWork.Servable(),
+		"loomy":     h.cfg.Loomy != nil && h.cfg.Loomy.Servable(),
 		"codearts":  h.cfg.CodeArts != nil && h.cfg.CodeArts.Servable(),
 		"officeace": h.cfg.OfficeAce != nil && h.cfg.OfficeAce.Servable(),
+		"doubao":    h.cfg.Doubao != nil && h.cfg.Doubao.Servable(),
 		"autoclaw":  h.cfg.AutoClaw != nil && h.cfg.AutoClaw.Servable(),
+		"api":       h.cfg.APIChan != nil && h.cfg.APIChan.Servable(),
 	}
 	// 恒无鉴权（负载均衡/编排探活只需 2xx/503 语义），身份靠 service 字段 + X-Service 头双保险。
 	w.Header().Set("X-Service", ServiceName)
@@ -399,24 +450,29 @@ func (h *Handler) modelsGrouped(w http.ResponseWriter, r *http.Request) {
 	}
 	list := h.modelList()
 	if len(g.Models) > 0 {
-		byBare := make(map[string][]map[string]any, len(list))
-		for _, entry := range list {
-			if id, _ := entry["id"].(string); id != "" {
-				bare := modelgroup.BareOf(id)
-				byBare[bare] = append(byBare[bare], entry)
-			}
-		}
+		// 前缀感知匹配：组条目按条目域匹配目录条目。不能用裸名判等——BareOf
+		// 已对 api:/trae: 等前缀返回裸名，组条目 "api:x" 会连带命中 cn 域同名
+		// 模型的目录条目，把主池模型串进本组列表（同名多渠道时串台）。
 		filtered := make([]map[string]any, 0, len(g.Models))
 		for _, m := range h.groupModelPriority(&g) {
-			// 组条目可带思考强度档位（"模型|档位"，groupModelPriority 已剥离）：
-			// 匹配按裸名；档位覆盖条目的 reasoning_effort 透出（覆盖目录默认档），
-			// 客户端拉 /models 即可发现组内生效档位。
-			eff := g.EffortOf(modelgroup.BareOf(m))
-			for _, entry := range byBare[modelgroup.BareOf(m)] {
-				if eff != "" {
-					entry["reasoning_effort"] = eff
+			entry, _ := modelgroup.SplitEffort(m)
+			realm, bare := resolveModel(entry)
+			eff := g.EffortOf(modelgroup.BareOf(entry))
+			for _, catalog := range list {
+				id, _ := catalog["id"].(string)
+				if id == "" {
+					continue
 				}
-				filtered = append(filtered, entry)
+				idRealm, idBare := resolveModel(id)
+				if idRealm != realm || idBare != bare {
+					continue
+				}
+				// 档位覆盖条目的 reasoning_effort 透出（覆盖目录默认档），
+				// 客户端拉 /models 即可发现组内生效档位。
+				if eff != "" {
+					catalog["reasoning_effort"] = eff
+				}
+				filtered = append(filtered, catalog)
 			}
 		}
 		list = filtered
@@ -532,8 +588,35 @@ func (h *Handler) modelList() []map[string]any {
 		}
 		out = append(out, entry)
 	}
+	// 图像生成模型（cn 域）：对话目录按 nonChatModel 剔除了生成类条目（它们走
+	// /v2/images/* 专用端点），这里单独探测后并入，客户端才能发现 /v1/images/*
+	// 该用哪个 model。带 image_generation=true 与 tags 标记，客户端可据此区分。
+	for _, mi := range h.fetchImageModels() {
+		entry := map[string]any{
+			"id":               "cn:" + mi.ID,
+			"object":           "model",
+			"created":          1753600000,
+			"owned_by":         "workbuddy",
+			"image_generation": true,
+		}
+		if mi.Name != "" {
+			entry["name"] = mi.Name
+		}
+		if len(mi.Tags) > 0 {
+			entry["tags"] = mi.Tags
+		}
+		if mi.Credits != "" {
+			entry["credits"] = mi.Credits
+		}
+		if mi.Vendor != "" {
+			entry["vendor"] = mi.Vendor
+		}
+		if mi.Description != "" {
+			entry["description"] = fmtCreditsPrefix(mi.Credits) + " " + mi.Description
+		}
+		out = append(out, entry)
+	}
 	// global 模型名单：仅 GlobalEnabled=true 时列出（逃生门）。
-	// 名单 = 纯动态探测结果（fetchGlobalModels，失败/无号 → 空）。
 	if h.cfg.GlobalEnabled {
 		// global 域 effort 能力三级查找：探测下发桶（权威）→ 静态兜底表 → 省略。
 		// 先 fetchGlobalModels（内部探测并落 effort 桶），再按 id 取快照。
@@ -578,14 +661,18 @@ func (h *Handler) modelList() []map[string]any {
 		out = append(out, h.cfg.Trae.ModelEntries()...)
 	}
 	// COSY 协议族三渠道名单：同 trae 口径（nil 或无账号不追加，零回归）。
-	if h.cfg.QoderWork != nil && h.cfg.QoderWork.HasAccounts() {
-		out = append(out, h.cfg.QoderWork.ModelEntries()...)
+	if h.cfg.QoderCN != nil && h.cfg.QoderCN.HasAccounts() {
+		out = append(out, h.cfg.QoderCN.ModelEntries()...)
 	}
 	if h.cfg.Qoder != nil && h.cfg.Qoder.HasAccounts() {
 		out = append(out, h.cfg.Qoder.ModelEntries()...)
 	}
 	if h.cfg.QwenWork != nil && h.cfg.QwenWork.HasAccounts() {
 		out = append(out, h.cfg.QwenWork.ModelEntries()...)
+	}
+	// Loomy 渠道名单：同 trae 口径（nil 或无账号不追加，零回归）。
+	if h.cfg.Loomy != nil && h.cfg.Loomy.HasAccounts() {
+		out = append(out, h.cfg.Loomy.ModelEntries()...)
 	}
 	// 华为云两渠道名单：同 trae 口径（nil 或无账号不追加，零回归）。
 	if h.cfg.CodeArts != nil && h.cfg.CodeArts.HasAccounts() {
@@ -594,9 +681,18 @@ func (h *Handler) modelList() []map[string]any {
 	if h.cfg.OfficeAce != nil && h.cfg.OfficeAce.HasAccounts() {
 		out = append(out, h.cfg.OfficeAce.ModelEntries()...)
 	}
+	// 豆包工作渠道名单：同 trae 口径（nil 或无账号不追加，零回归）。
+	if h.cfg.Doubao != nil && h.cfg.Doubao.HasAccounts() {
+		out = append(out, h.cfg.Doubao.ModelEntries()...)
+	}
 	// AutoClaw 渠道名单：同 trae 口径（nil 或无账号不追加，零回归）。
 	if h.cfg.AutoClaw != nil && h.cfg.AutoClaw.HasAccounts() {
 		out = append(out, h.cfg.AutoClaw.ModelEntries()...)
+	}
+	// API 渠道名单（用户自添加的 OpenAI 兼容第三方）：有启用渠道即列出
+	//（多渠道同模型去重为一条 api:<model>）。
+	if h.cfg.APIChan != nil {
+		out = append(out, h.cfg.APIChan.ModelEntries()...)
 	}
 	return out
 }
@@ -664,6 +760,53 @@ func (h *Handler) fetchDynamicModels() []upstream.ModelInfo {
 	return infos
 }
 
+// imageModelsCache 图像生成模型目录缓存（与 dynamicModelsCache 同 TTL/负缓存口径，
+// 独立桶：图像探测走三路 UA、比对话目录贵，且两者失效时机无关）。
+var imageModelsCache struct {
+	sync.RWMutex
+	ids      []upstream.ModelInfo
+	fetched  time.Time
+	lastFail time.Time
+}
+
+// fetchImageModels 图像生成模型目录（cn 域，10min 缓存 + 5min 负缓存）。
+// 无 cn 可用号时返回空（探测必须用真实账号，与 fetchDynamicModels 同口径）。
+func (h *Handler) fetchImageModels() []upstream.ModelInfo {
+	imageModelsCache.RLock()
+	if len(imageModelsCache.ids) > 0 && time.Since(imageModelsCache.fetched) < dynamicModelsTTL {
+		out := imageModelsCache.ids
+		imageModelsCache.RUnlock()
+		return out
+	}
+	if !imageModelsCache.lastFail.IsZero() && time.Since(imageModelsCache.lastFail) < modelsFetchFailCooldown {
+		imageModelsCache.RUnlock()
+		return nil
+	}
+	imageModelsCache.RUnlock()
+
+	uids := h.cfg.Pool.AvailableUIDsForRealm("cn")
+	if len(uids) == 0 {
+		return nil
+	}
+	acct := h.cfg.Pool.AuthByUID(uids[0])
+	if acct == nil {
+		return nil
+	}
+	infos, err := h.cfg.Upstream.ImageModels(acct)
+	if err != nil || len(infos) == 0 {
+		imageModelsCache.Lock()
+		imageModelsCache.lastFail = time.Now()
+		imageModelsCache.Unlock()
+		return nil
+	}
+	imageModelsCache.Lock()
+	imageModelsCache.ids = infos
+	imageModelsCache.fetched = time.Now()
+	imageModelsCache.lastFail = time.Time{}
+	imageModelsCache.Unlock()
+	return infos
+}
+
 // cachedModelsSnapshot 只读模型目录缓存（TTL 内快照）；缓存冷/空 → nil。
 // 不发起任何上游调用（hint 判定用：错误路径加一次 FetchModels 网络调用既拖慢
 // 错误响应、又污染上游调用语义）。
@@ -701,6 +844,11 @@ func isChatCompletionsPath(p string) bool {
 	return strings.HasSuffix(rest, "/v1") || strings.HasPrefix(rest, "/v1/")
 }
 
+// isSearchPath 判断是否为搜索端点。
+func isSearchPath(path string) bool {
+	return path == "/v1/search/messages"
+}
+
 // groupLookup 按名查模型组；注册表未装配（nil）视为不存在。
 func (h *Handler) groupLookup(name string) (modelgroup.Group, bool) {
 	return h.cfg.ModelGroups.Lookup(name)
@@ -712,31 +860,36 @@ func (h *Handler) groupLookup(name string) (modelgroup.Group, bool) {
 // 用谁」——各条目按所属渠道的最早积分到期时刻升序（workbuddy 取主池健康账号的
 // 最早到期批次；trae 按月度重置日估算，见 Gateway.EarliestCreditExpiry），主池
 // 积分更临期时 cn 条目自然排到 trae 之前，先用掉、好过白白过期。
-// 层 2（COSY 兜底层）：主池与 trae 都无 24h 临期信号 → qoder/qoderwork 条目整体
+// 层 2（COSY 兜底层）：主池与 trae 都无 24h 临期信号 → qoder/QoderCN 条目整体
 // 排到 trae/主池条目之前（COSY 渠道积分无批次概念、不用就留着，先烧它们保住
 // 会过期的）。两渠道都在层内，先后由书写顺序决定（qoder 写前先烧 qoder）。
-// 层 3（回落层）：qoder 与 qoderwork 都不可服务（未配置/无账号/全冷却）时本层
+// 层 3（回落层）：qoder 与 QoderCN 都不可服务（未配置/无账号/全冷却）时本层
 // 为空，回到层 1 既有规则；层 1/2 内部同等条件下保持配置书写顺序（trae 写前则
 // trae 先用）。
 // 次键：当前生效积分倍率升序（限时免费 = 0 排前），倍率相同的保持配置书写顺序；
 // 倍率或到期时刻未知者整体排在已知者之后。默认模型选取与 /models 列表都以此顺序
 // 为准。
+// api 条目（用户自配第三方渠道，"api:模型"）：合成倍率 0、无到期信号——排在
+// 有临期信号的渠道之后、未知倍率条目之前（免费兜底不抢先用权）。api 条目之间
+// 再按**档位升序**（lite→flash→基座→pro→max，见 apichan.TierOf）——default
+// 因此自动选最小可用档位，而不是固定配置文件里写的第一条；档位键是末位键，
+// 不改变 api 块相对其它域的既有位置。
 // 返回元素为剥掉思考强度后缀的条目原文（"cn:glm-5.3-flash|max" → "cn:glm-5.3-
 // flash"，档位由 groupEffortFor 按 bare 反查）；倍率查找同样基于剥离后的名字。
 func (h *Handler) groupModelPriority(g *modelgroup.Group) []string {
 	if g == nil || len(g.Models) == 0 {
 		return nil
 	}
-	// cosyBoost：层 2 生效条件——qoder/qoderwork 至少一个可服务，且主池/trae 均
+	// cosyBoost：层 2 生效条件——qoder/QoderCN 至少一个可服务，且主池/trae 均
 	// 无 24h 临期信号。每 priorities 调用算一次（层键全候选共享，不逐候选判定）。
 	poolSoon := false
 	if h.cfg.Pool != nil {
 		poolSoon = h.cfg.Pool.CountExpiring24h("") > 0
 	}
-	traeSoon := h.cfg.Trae != nil && h.cfg.Trae.HasExpiringWithin(24 * time.Hour)
+	traeSoon := h.cfg.Trae != nil && h.cfg.Trae.HasExpiringWithin(24*time.Hour)
 	cosyBoost := !poolSoon && !traeSoon &&
 		((h.cfg.Qoder != nil && h.cfg.Qoder.Servable()) ||
-			(h.cfg.QoderWork != nil && h.cfg.QoderWork.Servable()))
+			(h.cfg.QoderCN != nil && h.cfg.QoderCN.Servable()))
 	type cand struct {
 		model  string
 		rate   float64
@@ -744,6 +897,10 @@ func (h *Handler) groupModelPriority(g *modelgroup.Group) []string {
 		expiry time.Time // 所属渠道最早积分到期时刻
 		expOK  bool
 		boost  bool // 层 2 qoder 兜底层命中（qoder 条目且 qoderBoost）
+		// apiTier api 条目的档位（lite→flash→基座→pro→max；非 api 条目 -1）。
+		// 仅在「同为 api 条目且倍率相同（均合成 0）」时作为末位排序键：既有跨渠道
+		// 优先级（临期层 / 倍率）完全不变，只在 api 块内部叠加档位升序。
+		apiTier int
 	}
 	// 渠道到期时刻按 realm 缓存：组内同域条目共享一次查询。
 	expCache := map[string]struct {
@@ -761,6 +918,8 @@ func (h *Handler) groupModelPriority(g *modelgroup.Group) []string {
 			if h.cfg.Trae != nil {
 				t, ok = h.cfg.Trae.EarliestCreditExpiry()
 			}
+		case realm == "api":
+			// api 渠道是用户自配的第三方免费 token，无主池积分概念 → 无到期信号。
 		case h.cfg.Pool != nil:
 			t, ok = h.cfg.Pool.EarliestCreditExpiry(realm)
 		}
@@ -788,12 +947,24 @@ func (h *Handler) groupModelPriority(g *modelgroup.Group) []string {
 		} else if h.cfg.Upstream != nil {
 			rate = h.cfg.Upstream.ModelRate(realm, bare)
 		}
+		if realm == "api" {
+			// api 条目合成倍率 0：第三方渠道一般是免费 token，无上游倍率观测——
+			// 次键上排已知倍率之前（免费优先于未知）。但主键 expOK 恒 false
+			//（无到期信号），整体仍排在有临期积分信号的渠道之后：api 是免费
+			// 兜底，不抢占「谁先到期先用谁」的先用权。
+			rate = "0"
+		}
 		v, err := strconv.ParseFloat(rate, 64)
 		expiry, expOK := channelExpiry(realm)
+		tier := -1
+		if realm == "api" {
+			tier = apichan.TierOf(bare)
+		}
 		cands = append(cands, cand{
 			model: entry, rate: v, known: err == nil,
 			expiry: expiry, expOK: expOK,
-			boost: cosyBoost && (realm == "qoder" || realm == "qoderwork"),
+			boost: cosyBoost && (realm == "qoder" || realm == "qodercn"),
+			apiTier: tier,
 		})
 	}
 	sort.SliceStable(cands, func(i, j int) bool {
@@ -817,7 +988,16 @@ func (h *Handler) groupModelPriority(g *modelgroup.Group) []string {
 		if !a.known {
 			return false
 		}
-		return a.rate < b.rate
+		if a.rate != b.rate {
+			return a.rate < b.rate
+		}
+		// 末位键：api 块内部按档位升序（lite→flash→基座→pro→max）。只在
+		// 「两边都是 api 条目」时生效——api 与其它域条目同倍率时仍保持书写顺序
+		//（不越过既有优先级哲学）；非 api 条目 apiTier=-1，恒不参与本键。
+		if a.apiTier >= 0 && b.apiTier >= 0 && a.apiTier != b.apiTier {
+			return a.apiTier < b.apiTier
+		}
+		return false
 	})
 	out := make([]string, len(cands))
 	for i, c := range cands {
@@ -826,16 +1006,16 @@ func (h *Handler) groupModelPriority(g *modelgroup.Group) []string {
 	return out
 }
 
-// cosyChannelChat COSY 协议族三网关的公共对话面（qoder/qoderwork/qwenwork 的
+// cosyChannelChat COSY 协议族三网关的公共对话面（qoder/qodercn/qwenwork 的
 // Gateway 都实现该签名）。onAccount 上报选号；onOutcome 上报生效 outcome/状态码
-//（reqlog.OutcomeReporter，SSE 已 200 的流内业务错误经它让面板如实显示失败）。
+// （reqlog.OutcomeReporter，SSE 已 200 的流内业务错误经它让面板如实显示失败）。
 type cosyChannelChat interface {
 	ChatCompletions(w http.ResponseWriter, r *http.Request, bareModel string,
 		onAccount func(uid, nick string), onOutcome reqlog.OutcomeReporter)
 }
 
-// hwChannel 华为云两渠道（codearts/officeace）公共对话面：Gateway 都实现
-// cosyChannelChat 同款签名。
+// hwChannel 华为云两渠道（codearts/officeace）+ 豆包工作（doubao）的公共对话面：
+// 三个 Gateway 都实现 cosyChannelChat 同款签名（子网关自含选号/换号/冷却）。
 func (h *Handler) hwChannel(realm string) (cosyChannelChat, string) {
 	switch realm {
 	case "codearts":
@@ -848,6 +1028,11 @@ func (h *Handler) hwChannel(realm string) (cosyChannelChat, string) {
 			return nil, "officeace"
 		}
 		return h.cfg.OfficeAce, "officeace"
+	case "doubao":
+		if h.cfg.Doubao == nil {
+			return nil, "doubao"
+		}
+		return h.cfg.Doubao, "doubao"
 	}
 	return nil, ""
 }
@@ -857,10 +1042,15 @@ func (h *Handler) cosyChannel(realm string) (cosyChannelChat, string) {
 	switch realm {
 	case "qoder":
 		return h.cfg.Qoder, "qoder"
-	case "qoderwork":
-		return h.cfg.QoderWork, "qoderwork"
+	case "qodercn":
+		return h.cfg.QoderCN, "qodercn"
 	case "qwenwork":
 		return h.cfg.QwenWork, "qwenwork"
+	case "loomy":
+		if h.cfg.Loomy == nil {
+			return nil, "loomy"
+		}
+		return h.cfg.Loomy, "loomy"
 	}
 	return nil, ""
 }
@@ -883,6 +1073,9 @@ func (h *Handler) realmServable(realm string) bool {
 // 阻塞、且所属渠道当前可服务的模型；全部不可选时回退优先级最高者（让请求走正常
 // 错误路径，客户端拿到上游/模型级阻塞的如实报错，而不是编造 404）。组不限模型时
 // 返回空串（维持"无模型"请求的既有行为）。
+// api 条目在优先级序里按档位升序（lite→flash→基座→pro→max），本函数取第一个
+// 有启用渠道的条目——即「最小可用档位」；运行时若该档全部失败，组路由用
+// apiDefaultChain 逐档升。
 // 第二返回值为该模型的思考强度配置（组条目 "|档位" 后缀，见 Group.Models），
 // 供组路由注入 reasoning_effort；未配置返回 ""（绝不注入，默认档由上游自决）。
 func (h *Handler) groupDefaultModel(g *modelgroup.Group) (string, string) {
@@ -903,7 +1096,7 @@ func (h *Handler) groupDefaultModel(g *modelgroup.Group) (string, string) {
 		// COSY 协议族条目：同 trae 口径——渠道关闭或无可服务账号时跳过
 		//（cosy 池无主池的模型级冷却语义，不查 ModelBlocked）。
 		switch realm {
-		case "qoder", "qoderwork", "qwenwork":
+		case "qoder", "qodercn", "qwenwork", "loomy":
 			gw, _ := h.cosyChannel(realm)
 			if gw == nil {
 				continue
@@ -913,7 +1106,7 @@ func (h *Handler) groupDefaultModel(g *modelgroup.Group) (string, string) {
 				if !ch.Servable() {
 					continue
 				}
-			case *qoderwork.Gateway:
+			case *qodercn.Gateway:
 				if !ch.Servable() {
 					continue
 				}
@@ -921,6 +1114,21 @@ func (h *Handler) groupDefaultModel(g *modelgroup.Group) (string, string) {
 				if !ch.Servable() {
 					continue
 				}
+			case *loomy.Gateway:
+				if !ch.Servable() {
+					continue
+				}
+			}
+			return m, g.EffortOf(bare)
+		}
+		// api 渠道条目：主池的模型级冷却（6004/11102 负缓存）与 realm 健康度对
+		// 第三方 api 渠道无意义（渠道是用户自配的 OpenAI 兼容端点，冷却状态留在
+		// apichan Registry 内部、组不感知）——只看注册表装配且该模型有启用渠道。
+		// HasModel 只看配置存在性（冷却中的渠道仍是兜底候选），不因冷却把
+		// default 卡死在别的条目上。
+		if realm == "api" {
+			if h.cfg.APIChan == nil || !h.cfg.APIChan.HasModel(bare) {
+				continue
 			}
 			return m, g.EffortOf(bare)
 		}
@@ -940,6 +1148,28 @@ func (h *Handler) groupDefaultModel(g *modelgroup.Group) (string, string) {
 		return order[0], g.EffortOf(bare)
 	}
 	return "", ""
+}
+
+// apiDefaultChain 组内 api 条目的升档链（按 groupModelPriority 顺序，即档位
+// 升序 lite→flash→基座→pro→max），只保留当前有启用渠道的模型（HasModel 只看
+// 配置存在性——冷却中的渠道仍作为该档兜底候选被尝试）。仅在 default 自动选中
+// api 模型时使用：档内先轮换 + 冷却兜底，整档失败再升下一档；链里只有 api 条目，
+// 绝不掺入其它域（沿用 api 不参与跨渠道 failover 的边界）。
+func (h *Handler) apiDefaultChain(g *modelgroup.Group) []string {
+	if g == nil || h.cfg.APIChan == nil {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, m := range h.groupModelPriority(g) {
+		realm, bare := resolveModel(m)
+		if realm != "api" || bare == "" || seen[bare] || !h.cfg.APIChan.HasModel(bare) {
+			continue
+		}
+		seen[bare] = true
+		out = append(out, bare)
+	}
+	return out
 }
 
 // pickForGroup 模型组感知选号：
@@ -1004,6 +1234,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request, groupN
 	//   2. model 明确指定其它值 → 必须在组内白名单（按裸名判等，Allow 剥
 	//      cn:/global: 前缀），否则 400 model_not_in_group 并附允许清单（组不限
 	//      模型时跳过校验）。
+	// autoDefaultAPI 记录本次模型是否是 default 机制自动选出的 api 条目：只有这种
+	// 情况才允许运行时按档位升档（显式点名的模型严格按名命中，绝不降级/升档）。
+	autoDefaultAPI := false
 	if grp != nil {
 		if bare := modelgroup.BareOf(peek.Model); bare == "" || bare == groupName || bare == "default" {
 			if chosen, eff := h.groupDefaultModel(grp); chosen != "" {
@@ -1013,6 +1246,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request, groupN
 					body = setModelField(body, chosen)
 				}
 				peek.Model = chosen
+				if r, _ := resolveModel(chosen); r == "api" {
+					autoDefaultAPI = true
+				}
 				if eff != "" {
 					body = setReasoningEffortField(body, eff)
 				}
@@ -1028,9 +1264,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request, groupN
 				fmt.Sprintf("model %q is not in group %q", peek.Model, groupName),
 				"allowed models in group "+groupName+": "+strings.Join(allowed, ", "))
 			return
-		} else if eff := grp.EffortOf(bare); eff != "" {
-			// 客户端点名组内模型且该条目配置了思考强度：同样强制注入/覆盖。
-			body = setReasoningEffortField(body, eff)
+		} else {
+			// 白名单命中：把请求 model 归一化回组内条目原文（剥档位）后再参与
+			// realm 解析——客户端写裸名 "x" 即可命中 "api:x"/"trae:x" 条目的
+			// 白名单（Allows/BareOf 按裸名判等），但裸名会被 resolveModel 路由
+			// 到 cn 主池；组语义是「条目即渠道」，必须按条目原文（含域前缀）
+			// 分发。cn 条目改写后仍解析为 cn，行为零回归。
+			if canon := grp.CanonicalOf(bare, peek.Model); canon != "" && canon != peek.Model {
+				body = setModelField(body, canon)
+				peek.Model = canon
+			}
+			if eff := grp.EffortOf(bare); eff != "" {
+				// 客户端点名组内模型且该条目配置了思考强度：同样强制注入/覆盖。
+				body = setReasoningEffortField(body, eff)
+			}
 		}
 	}
 
@@ -1060,12 +1307,27 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request, groupN
 	}
 	defer st.done()
 
+	// developer 角色统一归一化（realm 分发前，一次覆盖全部渠道）。
+	// 背景（2026-11-09 实测）：trae 渠道被客户端的 developer 角色 4027 拒绝；
+	// 排查发现 qodercn/qwenwork（BuildAgentBody 原样透传 messages）、codearts/
+	// officeace（prepareBody 不动 role）、autoclaw（prompt 闸门认 developer 但
+	// 出站透传原样）同样漏防。developer 是 OpenAI 新规范里 system 的别名
+	// （Codex/Cursor 等新客户端用它承载 system 级指令），改写为 system 不丢语义。
+	// 各渠道自带的归一化（cn 主池 / trae / qoder body 折叠）保持不动——先全局
+	// 归一再进子网关，子网关的处理变成幂等无害。api 渠道豁免：第三方 OpenAI
+	// 兼容端点 developer 是合法 role，不替上游做决定。
+	if realm != "api" {
+		if nb := normalizeDeveloperRoles(body); nb != nil {
+			body = nb
+		}
+	}
+
 	// 跨渠道失败转移（时点 a）：请求点名了某个渠道，但该渠道整体不可服务
 	//（未启用 / 无可用账号）。此时把请求交给其它已装配渠道，而不是把错误
 	// 直接透传给客户端——点名渠道压根没有可用账号，硬报错等于白白放弃其它渠道。
 	// cn/global 走主链路（下方），不在此列（主链路轮转在函数内部，无法作为
 	// 一个「渠道网关」被调用）。
-	if h.cfg.Failover.Enabled && realm != "cn" && realm != "global" &&
+	if h.cfg.Failover.Enabled && realm != "cn" && realm != "global" && realm != "api" &&
 		!h.servableByName(realm) {
 		if h.failoverDispatch(w, r, body, grp, realm, bareModel, st) {
 			return
@@ -1097,52 +1359,95 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request, groupN
 		}, st.reportOutcome)
 		return
 	}
-	// COSY 协议族三渠道分发：语义同 trae（子网关自含选号/轮转/错误冷却，
-	// st.logged 抑制外层表格行防双行记账；账号经 onAccount 回写请求统计）。
+	// COSY 协议族三渠道分发：语义同 trae（子网关自含选号/轮转/错误冷却）；账号经
+	// onAccount 回写请求统计。子网关不自打表格行，外层行（chatStat.done → 环形
+	// 缓冲镜像）就是它们的请求级运行日志——不再抑制（2026-10-26：此前一律
+	// st.logged 抑制，面板「运行日志」里这三个渠道完全没有请求级行）。响应经
+	// responseObserver 包裹以捕获状态码回填行（子网关成功路径不调 reportOutcome，
+	// 不回填则行里恒显示 0）。
 	if gw, name := h.cosyChannel(realm); gw != nil {
-		st.logged = true
+		obs := &responseObserver{ResponseWriter: w}
 		r.Body = io.NopCloser(bytes.NewReader(body))
-		gw.ChatCompletions(w, r, bareModel, func(uid, nick string) {
+		gw.ChatCompletions(obs, r, bareModel, func(uid, nick string) {
 			st.uid, st.nick = uid, nick
 		}, st.reportOutcome)
+		if st.status == 0 {
+			st.status = obs.status
+		}
 		return
-	} else if realm == "qoder" || realm == "qoderwork" || realm == "qwenwork" {
+	} else if realm == "qoder" || realm == "qodercn" || realm == "qwenwork" || realm == "loomy" {
 		st.status = http.StatusNotFound
 		st.outcome = reqlog.OutcomeHTTPError
 		writeOpenAIError(w, http.StatusNotFound, "unknown_model",
 			name+" channel is disabled (no accounts imported or channel not configured)")
 		return
 	}
-	// 华为云两渠道分发（codearts / officeace）：语义同 trae/COSY——
-	// 子网关自含选号/换号/错误冷却，st.logged 抑制外层表格行。
+	// 华为云两渠道 + 豆包工作分发（codearts / officeace / doubao）：语义同 COSY——
+	// 子网关自含选号/换号/错误冷却；不自打表格行，外层行即请求级运行日志
+	//（状态码经 observer 回填）。
 	if hw, name := h.hwChannel(realm); hw != nil {
-		st.logged = true
+		obs := &responseObserver{ResponseWriter: w}
 		r.Body = io.NopCloser(bytes.NewReader(body))
-		hw.ChatCompletions(w, r, bareModel, func(uid, nick string) {
+		hw.ChatCompletions(obs, r, bareModel, func(uid, nick string) {
 			st.uid, st.nick = uid, nick
 		}, st.reportOutcome)
+		if st.status == 0 {
+			st.status = obs.status
+		}
 		return
-	} else if realm == "codearts" || realm == "officeace" {
+	} else if realm == "codearts" || realm == "officeace" || realm == "doubao" {
 		st.status = http.StatusNotFound
 		st.outcome = reqlog.OutcomeHTTPError
 		writeOpenAIError(w, http.StatusNotFound, "unknown_model",
 			name+" channel is disabled (no accounts imported or channel not configured)")
 		return
 	}
-	// AutoClaw 渠道分发（autoclaw:）：语义同 trae/COSY——子网关自含选号/换号/
-	// 错误冷却，st.logged 抑制外层表格行。
+	// AutoClaw 渠道分发（autoclaw:）：语义同 COSY——子网关自含选号/换号/错误冷却；
+	// 不自打表格行，外层行即请求级运行日志（状态码经 observer 回填）。
 	if g := h.cfg.AutoClaw; g != nil && realm == "autoclaw" {
-		st.logged = true
+		obs := &responseObserver{ResponseWriter: w}
 		r.Body = io.NopCloser(bytes.NewReader(body))
-		g.ChatCompletions(w, r, bareModel, func(uid, nick string) {
+		g.ChatCompletions(obs, r, bareModel, func(uid, nick string) {
 			st.uid, st.nick = uid, nick
 		}, st.reportOutcome)
+		if st.status == 0 {
+			st.status = obs.status
+		}
 		return
 	} else if realm == "autoclaw" {
 		st.status = http.StatusNotFound
 		st.outcome = reqlog.OutcomeHTTPError
 		writeOpenAIError(w, http.StatusNotFound, "unknown_model",
 			"autoclaw channel is disabled (no accounts imported or channel not configured)")
+		return
+	}
+	// API 渠道分发（api:）：语义同 COSY 系——子网关自含多渠道轮换/冷却/错误透传；
+	// onAccount 回传实际选中（或最后尝试）的渠道，表格账号列展示渠道名。
+	//
+	// default 自动选出的 api 模型额外带上升档链（apiDefaultChain：档位升序，仅
+	// api 条目）：档内先轮换 + 冷却兜底 → 整档失败才升下一档 → 全链失败原样报错。
+	// 显式点名的模型（含 "api:pro"）链长恒为 1，严格按名命中，绝不降级。
+	if reg := h.cfg.APIChan; reg != nil && realm == "api" {
+		obs := &responseObserver{ResponseWriter: w}
+		r.Body = io.NopCloser(bytes.NewReader(body)) // 顶层已读 body，子网关重读前回填
+		models := []string{bareModel}
+		if autoDefaultAPI && grp != nil {
+			if chain := h.apiDefaultChain(grp); len(chain) > 0 {
+				models = chain
+			}
+		}
+		reg.ChatCompletionsAuto(obs, r, models, func(uid, nick string) {
+			st.uid, st.nick = uid, nick
+		}, st.reportOutcome)
+		if st.status == 0 {
+			st.status = obs.status
+		}
+		return
+	} else if realm == "api" {
+		st.status = http.StatusNotFound
+		st.outcome = reqlog.OutcomeHTTPError
+		writeOpenAIError(w, http.StatusNotFound, "unknown_model",
+			"api channel registry is not configured (add channels in panel: API 渠道)")
 		return
 	}
 
@@ -1612,6 +1917,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request, groupN
 				if total, tok := stats.TotalTokens(); tok && total > 0 {
 					h.cfg.Pool.NoteModelCost(acct.UID, bareModel, credit, total)
 				}
+			} else if total, tok := stats.TotalTokens(); tok && total > 0 {
+				// usage 有 token 无 credit：按账本实测单价估算扣减内存余额。
+				h.cfg.Pool.EstimateModelCost(acct.UID, bareModel, total)
 			}
 			rc.Close()
 			return
@@ -1645,11 +1953,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request, groupN
 			log.Printf("WARN: [server] non-stream model=%s: saw %d native tool call block(s) but repaired none (tool names known=%d)",
 				bareModel, m, len(declaredTools))
 		}
-		credit, total, hasCredit := usageCreditTotal(resp)
+		credit, hasCredit, usageTotal, hasUsageTotal := usageCreditTotal(resp)
 		if usage, ok := resp["usage"].(map[string]any); ok {
-			if hit, okH := upstream.UsageCacheHitTokens(usage); okH {
-				miss, _ := upstream.UsageCacheMissTokens(usage)
-				st.cacheHit, st.cacheMiss, st.hasCache = int64(hit), int64(miss), true
+			// 对称反推（issue #170）：hit 缺失/为 0 但 miss 显式存在时按 prompt-miss
+			// 反推 hit，避免「接近全命中」被误判为整段未命中。
+			if hit, miss, okC := cacheTokensFromUsage(usage); okC {
+				st.cacheHit, st.cacheMiss, st.hasCache = hit, miss, true
 			}
 		}
 		recordAttempt(acct.UID, usageDeltaFromResponse(resp), credit, hasCredit, attemptStarted, 0)
@@ -1667,7 +1976,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request, groupN
 		if hasCredit {
 			st.credit = credit
 			st.hasCredit = true
-			h.cfg.Pool.NoteModelCost(acct.UID, bareModel, credit, total)
+			h.cfg.Pool.NoteModelCost(acct.UID, bareModel, credit, usageTotal)
+		} else if hasUsageTotal {
+			// 上游没回 usage.credit：按账本实测单价估算扣减内存余额（无观测
+			// 则不扣），长间隔余额刷新下选号仍随消耗收敛。
+			h.cfg.Pool.EstimateModelCost(acct.UID, bareModel, usageTotal)
 		}
 		return
 	}
@@ -1774,6 +2087,46 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request, groupN
 	}
 }
 
+// normalizeDeveloperRoles 把请求体 messages 里的 developer 角色统一归一为 system
+//（realm 分发前的全局兜底，见 chatCompletions 内注释）。返回 nil = 无需改写
+//（坏 JSON / 无 messages / 无 developer），调用方保持原 body。
+func normalizeDeveloperRoles(body []byte) []byte {
+	if len(body) == 0 {
+		return nil
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return nil
+	}
+	msgs, ok := obj["messages"].([]any)
+	if !ok {
+		return nil
+	}
+	changed := false
+	for _, m := range msgs {
+		msg, ok := m.(map[string]any)
+		if !ok {
+			continue
+		}
+		role, ok := msg["role"].(string)
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(role), "developer") {
+			msg["role"] = "system"
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return nil
+	}
+	return out
+}
+
 // setModelField 强制写入/覆盖请求体的 model 字段。与 rewriteModel（logging.go）
 // 的区别：字段缺失时注入而非保留——模型组的默认模型选择要给没传 model 的请求
 // 补上组内选中的模型名，否则出站 body 无 model 会被上游 400。
@@ -1872,18 +2225,21 @@ func promptTooLongMessage(body string) string {
 }
 
 // usageCreditTotal 从聚合响应取 usage.credit 与 total_tokens（成本台账非流式入口）。
-// 任一字段缺失/非法 → ok=false（不记录）。
-func usageCreditTotal(resp map[string]any) (credit float64, total int, ok bool) {
+// credit 只在字段**显式存在**时采信（与流式 chatStatsReader.Credit 同口径）：
+// key 缺失 ≠ 实测免费，误读成 0 会写入「实测免费 tier 0」假观测，把收费模型
+// 判免费并带偏成本分层。total 缺失/非正 → hasTotal=false。
+func usageCreditTotal(resp map[string]any) (credit float64, hasCredit bool, total int, hasTotal bool) {
 	usage, _ := resp["usage"].(map[string]any)
 	if usage == nil {
-		return 0, 0, false
+		return 0, false, 0, false
 	}
-	c, _ := usage["credit"].(float64)
-	t, _ := usage["total_tokens"].(float64)
-	if t <= 0 {
-		return 0, 0, false
+	if c, ok := usage["credit"].(float64); ok {
+		credit, hasCredit = c, true
 	}
-	return c, int(t), true
+	if t, ok := usage["total_tokens"].(float64); ok && t > 0 {
+		total, hasTotal = int(t), true
+	}
+	return
 }
 
 // rotateBackoff 轮转间指数退避 + 抖动（WAF 403 修复 P0-2）：第 i 次轮转失败

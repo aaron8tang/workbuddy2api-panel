@@ -95,7 +95,7 @@ func TestSplitRealm(t *testing.T) {
 		{"cn:glm-5.2", "cn", "glm-5.2"},
 		{"global:hy3", "global", "hy3"},
 		{"trae:glm-5.2", "trae", "glm-5.2"},
-		{"qoderwork:Qwen3.7-Max", "qoderwork", "Qwen3.7-Max"},
+		{"qodercn:Qwen3.7-Max", "qodercn", "Qwen3.7-Max"},
 		{"glm-5.2", "cn", "glm-5.2"},
 		{"weird:x", "cn", "weird:x"},
 	}

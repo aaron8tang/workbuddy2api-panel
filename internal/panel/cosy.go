@@ -1,5 +1,5 @@
-// cosy.go 面板 COSY 协议族三渠道端点：把 qoder / qoderwork / qwenwork 网关的
-// 账号管理 handler 挂到 /panel/api/{qoder,qoderwork,qwenwork}/* 前缀下，
+// cosy.go 面板 COSY 协议族三渠道端点：把 qoder / qodercn / qwenwork 网关的
+// 账号管理 handler 挂到 /panel/api/{qoder,QoderCN,qwenwork}/* 前缀下，
 // 鉴权与既有面板端点同口径（withAuth）。
 //
 // 渠道关闭（main 未装配网关）时不注册任何端点：前端探测 404 即显示「渠道未启用」，
@@ -27,9 +27,17 @@ func (p *Panel) cosyRoutes() {
 		p.mux.HandleFunc("GET "+prefix+"/login/result", p.withAuth(g.LoginResultHandler))
 		p.mux.HandleFunc("POST "+prefix+"/login/cancel", p.withAuth(g.LoginCancelHandler))
 		p.mux.HandleFunc("POST "+prefix+"/models/refresh", p.withAuth(g.ModelsRefreshHandler))
+		// 每日签到（sash campaigns；2026-10-26 与 qodercn 对齐补齐）。
+		p.mux.HandleFunc("POST "+prefix+"/accounts/{uid}/credits", p.withAuth(g.CreditsHandler))
+		p.mux.HandleFunc("POST "+prefix+"/accounts/{uid}/checkin", p.withAuth(g.CheckinOneHandler))
+		p.mux.HandleFunc("POST "+prefix+"/checkin", p.withAuth(g.CheckinHandler))
+		// 保活：每天一次真实对话累加服务端连续活跃天数（仅 Qoder 国际版有此需求）。
+		p.mux.HandleFunc("POST "+prefix+"/keepalive", p.withAuth(g.KeepaliveHandler))
+		p.mux.HandleFunc("POST "+prefix+"/accounts/{uid}/keepalive", p.withAuth(g.KeepaliveOneHandler))
+		p.mux.HandleFunc("GET "+prefix+"/activity", p.withAuth(g.ActivityHandler))
 	}
-	if g := p.cfg.QoderWork; g != nil {
-		prefix := "/panel/api/qoderwork"
+	if g := p.cfg.QoderCN; g != nil {
+		prefix := "/panel/api/qodercn"
 		p.mux.HandleFunc("GET "+prefix+"/status", p.withAuth(func(w http.ResponseWriter, r *http.Request) {
 			p.cosyStatus(w, g.Servable(), g.HasAccounts())
 		}))
@@ -40,6 +48,7 @@ func (p *Panel) cosyRoutes() {
 		p.mux.HandleFunc("POST "+prefix+"/accounts/{uid}/refresh", p.withAuth(g.RefreshHandler))
 		p.mux.HandleFunc("GET "+prefix+"/accounts/{uid}/json", p.withAuth(g.JSONHandler))
 		p.mux.HandleFunc("POST "+prefix+"/accounts/{uid}/credits", p.withAuth(g.CreditsHandler))
+		p.mux.HandleFunc("POST "+prefix+"/accounts/{uid}/checkin", p.withAuth(g.CheckinOneHandler))
 		p.mux.HandleFunc("POST "+prefix+"/checkin", p.withAuth(g.CheckinHandler))
 		p.mux.HandleFunc("POST "+prefix+"/login", p.withAuth(g.LoginStartHandler))
 		p.mux.HandleFunc("GET "+prefix+"/login/result", p.withAuth(g.LoginResultHandler))
@@ -57,9 +66,30 @@ func (p *Panel) cosyRoutes() {
 		p.mux.HandleFunc("PATCH "+prefix+"/accounts/{uid}", p.withAuth(g.PatchHandler))
 		p.mux.HandleFunc("POST "+prefix+"/accounts/{uid}/refresh", p.withAuth(g.RefreshHandler))
 		p.mux.HandleFunc("GET "+prefix+"/accounts/{uid}/json", p.withAuth(g.JSONHandler))
+		p.mux.HandleFunc("POST "+prefix+"/accounts/{uid}/credits", p.withAuth(g.CreditsHandler))
 		p.mux.HandleFunc("POST "+prefix+"/login", p.withAuth(g.LoginStartHandler))
 		p.mux.HandleFunc("GET "+prefix+"/login/result", p.withAuth(g.LoginResultHandler))
 		p.mux.HandleFunc("POST "+prefix+"/login/cancel", p.withAuth(g.LoginCancelHandler))
+		p.mux.HandleFunc("POST "+prefix+"/models/refresh", p.withAuth(g.ModelsRefreshHandler))
+		// 每日签到（sash campaigns；2026-10-26 与 qodercn 对齐补齐）。
+		p.mux.HandleFunc("POST "+prefix+"/accounts/{uid}/checkin", p.withAuth(g.CheckinOneHandler))
+		p.mux.HandleFunc("POST "+prefix+"/checkin", p.withAuth(g.CheckinHandler))
+	}
+	// Loomy 渠道（loomyad.xunfei.cn OpenAI 兼容）：登录态来自桌面端
+	// auth-session.json，导入制（无设备码登录流）；无签到概念，仅积分查询。
+	// handler 全部由 internal/loomy 自带，路由形态与 COSY 三渠道一致。
+	if g := p.cfg.Loomy; g != nil {
+		prefix := "/panel/api/loomy"
+		p.mux.HandleFunc("GET "+prefix+"/status", p.withAuth(func(w http.ResponseWriter, r *http.Request) {
+			p.cosyStatus(w, g.Servable(), g.HasAccounts())
+		}))
+		p.mux.HandleFunc("GET "+prefix+"/accounts", p.withAuth(g.AccountsHandler))
+		p.mux.HandleFunc("POST "+prefix+"/accounts/import", p.withAuth(g.ImportHandler))
+		p.mux.HandleFunc("DELETE "+prefix+"/accounts/{uid}", p.withAuth(g.DeleteHandler))
+		p.mux.HandleFunc("PATCH "+prefix+"/accounts/{uid}", p.withAuth(g.PatchHandler))
+		p.mux.HandleFunc("POST "+prefix+"/accounts/{uid}/refresh", p.withAuth(g.RefreshHandler))
+		p.mux.HandleFunc("GET "+prefix+"/accounts/{uid}/json", p.withAuth(g.JSONHandler))
+		p.mux.HandleFunc("POST "+prefix+"/accounts/{uid}/credits", p.withAuth(g.CreditsHandler))
 		p.mux.HandleFunc("POST "+prefix+"/models/refresh", p.withAuth(g.ModelsRefreshHandler))
 	}
 }

@@ -98,6 +98,7 @@ func PrepareBody(src []byte) []byte {
 	obj["config_name"] = model
 	obj["model"] = model
 
+	normalizeRoles(obj)
 	normalizeToolChoice(obj)
 	normalizeTools(obj)
 	out, err := json.Marshal(obj)
@@ -105,6 +106,35 @@ func PrepareBody(src []byte) []byte {
 		return src
 	}
 	return out
+}
+
+// normalizeRoles 把 messages 里的 developer 角色归一为 system。
+//
+// 背景（2026-11-09 实测）：SOLO 上游对 messages 的 role 做白名单校验
+// （['system','assistant','user','tool','function']），developer 不在内，
+// 命中即 stream error code=4027 "developer is not one of [...]"。
+// developer 是 OpenAI 新规范里 system 的别名（Codex/Cursor 等新客户端用它
+// 承载 system 级指令），改写为 system 不丢语义。与主池
+// internal/upstream/payload.go 的同名归一化对齐；即使 sanitize=false 也照常归一。
+// 只认 developer：其余 role 原样保留，不合并、不重排、不删除任何消息。
+func normalizeRoles(obj map[string]any) {
+	msgs, ok := obj["messages"].([]any)
+	if !ok {
+		return
+	}
+	for _, m := range msgs {
+		msg, ok := m.(map[string]any)
+		if !ok {
+			continue
+		}
+		role, ok := msg["role"].(string)
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(role), "developer") {
+			msg["role"] = "system"
+		}
+	}
 }
 
 // DefaultConfigName 默认模型（glm-5.2，实测可用）。

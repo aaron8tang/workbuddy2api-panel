@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/batchgate"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/stagger"
@@ -72,6 +73,14 @@ type Config struct {
 	// 完成后挂载（网关 nil = 渠道关闭 = nil 钩子 = 到点跳过）。返回值是结果摘要
 	// 行（每条一行，进运行日志），便于统一呈现。
 	ChannelCheckinHooks []ChannelCheckinHook
+	// 渠道余额钩子（ChannelBalanceHooks）：主账号池之外的渠道（目前仅 qoder
+	// 有 /sash/api/v2/me/usage 额度端点）随主池余额刷新一并回查，结果进运行日志。
+	// 装配期对象，改动需重启（同 ChannelCheckinHooks）。
+	ChannelBalanceHooks []ChannelCheckinHook
+	// 渠道保活钩子（ChannelKeepaliveHooks）：主账号池 token 保活时点上，把渠道
+	// 账号一起带上（目前仅 qoder：发一次真实对话累加服务端连续活跃天数）。
+	// 挂在 doKeepalive 内，定时与手动两条入口都覆盖；装配期对象，改动需重启。
+	ChannelKeepaliveHooks []ChannelCheckinHook
 }
 
 // ChannelCheckinHook 一个渠道的签到钩子：Name 用于日志标识，Run 执行并返回
@@ -101,13 +110,14 @@ type Scheduler struct {
 	// SetBalanceInterval 可任意时刻热改（面板保存配置）。
 	balanceInterval atomic.Int64
 
-	// batchMu 全局批量闸门：同一时刻只允许一个「遍历全部账号」的批量任务在跑
+	// batch 全局批量闸门：同一时刻只允许一个「遍历全部账号」的批量任务在跑
 	// （签到/旅行/活跃/保活/余额/积分包，无论手动按钮、定时槽还是后台 ticker 触发）。
 	// 防的是交叉并发：手动×定时、连点、同槽多族、余额 ticker 撞上签到等——
 	// 账号间错峰只保证单批内部有序，两批交叉仍会同秒打同一账号。
-	// 忙时 TryLock 失败直接拒绝：定时任务下轮再跑，余额/积分包晚一个周期无影响，
-	// 手动点击收到「执行中」日志。零值可用（测试直接字面构造 Scheduler）。
-	batchMu sync.Mutex
+	// 忙时 TryAcquire 失败直接拒绝：定时任务下轮再跑，余额/积分包晚一个周期
+	// 无影响，手动点击收到「执行中」日志（含正在执行的任务名）。零值可用
+	// （测试直接字面构造 Scheduler）。
+	batch batchgate.Gate
 }
 
 // New 构建。
@@ -173,6 +183,21 @@ func (s *Scheduler) SetGrowthHook(fn func()) {
 func (s *Scheduler) SetChannelCheckinHooks(hooks []ChannelCheckinHook) {
 	s.schedMu.Lock()
 	s.cfg.ChannelCheckinHooks = hooks
+	s.schedMu.Unlock()
+}
+
+// SetChannelBalanceHooks 挂载渠道余额钩子表（main 在网关构造完成后调用）。
+func (s *Scheduler) SetChannelBalanceHooks(hooks []ChannelCheckinHook) {
+	s.schedMu.Lock()
+	s.cfg.ChannelBalanceHooks = hooks
+	s.schedMu.Unlock()
+}
+
+// SetChannelKeepaliveHooks 挂载渠道保活钩子表（main 在网关构造完成后调用；
+// nil 或空表 = 保活只跑主账号池，渠道不参与）。
+func (s *Scheduler) SetChannelKeepaliveHooks(hooks []ChannelCheckinHook) {
+	s.schedMu.Lock()
+	s.cfg.ChannelKeepaliveHooks = hooks
 	s.schedMu.Unlock()
 }
 
@@ -429,32 +454,41 @@ func (s *Scheduler) Run(ctx context.Context) {
 			// 间隔；族间不复用 waitGroup 并行（并行族之间没有账号间错峰保护，
 			// 且闸门忙时会拒绝整族导致任务丢失）。闸门保证手动×定时×ticker
 			// 全局互斥：拿不到说明已有别的批量在跑，本轮放弃，下轮再算。
-			if s.tryAcquireBatch("定时批量") {
+			if s.tryAcquireBatch("定时批量", false) {
 				s.runBatch(ctx, kinds)
-				s.batchMu.Unlock()
+				s.batch.Release()
 			}
 		}
 	}
 }
 
-// runBatch 串行执行一批任务（同一唤醒时刻的多类任务）：调用方已持有 batchMu
-// 闸门，这里直接直调各族实现（do*）。串行而非并行——并行族之间没有账号间错峰
+// runBatch 串行执行一批任务（同一唤醒时刻的多类任务）：调用方已持有 batch 闸门，
+// 这里直接直调各族实现（do*）。串行而非并行——并行族之间没有账号间错峰
 // 保护，同一秒两族各打同一账号与单族内同秒等价；串行让跨族访问天然错开。
 // ctx 取消时由各任务内部的可取消等待快速收尾。
+// 每族开始前更新闸门持有者名（「定时批量/签到」…）：闸门被拒方看到的名字
+// 精确到当前正在跑的族；本批含签到族时标记 Checkin（被拒的签到请求据此
+// 给出「结束后无需重新触发」的结论）。
 func (s *Scheduler) runBatch(ctx context.Context, kinds []taskKind) {
 	for _, k := range kinds {
 		switch k {
 		case taskCheckin:
+			s.batch.Rename(batchgate.Hold{Name: "定时批量/签到", Checkin: true})
 			s.doCheckin()
 		case taskTravel:
+			s.batch.Rename(batchgate.Hold{Name: "定时批量/旅行", Checkin: false})
 			s.doTravel()
 		case taskActivity:
+			s.batch.Rename(batchgate.Hold{Name: "定时批量/活跃上报", Checkin: false})
 			s.runActivity(ctx)
 		case taskKeepalive:
+			s.batch.Rename(batchgate.Hold{Name: "定时批量/保活", Checkin: false})
 			s.doKeepalive()
 		case taskBlackcat:
+			s.batch.Rename(batchgate.Hold{Name: "定时批量/夜猫子", Checkin: false})
 			s.RunBlackcatNow()
 		case taskGrowth:
+			s.batch.Rename(batchgate.Hold{Name: "定时批量/成长任务", Checkin: false})
 			// 成长任务队列：回调在 panel 侧异步启动（返回不等执行完），nil 未挂载则跳过。
 			s.schedMu.Lock()
 			hook := s.cfg.GrowthHook
@@ -482,15 +516,21 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-// tryAcquireBatch 全局批量闸门：拿到即独占批量执行权（调用方负责 Unlock），
+// tryAcquireBatch 全局批量闸门：拿到即独占批量执行权（调用方负责 Release），
 // 拿不到返回 false 并落一行拒绝日志（定时任务下轮再跑；手动入口由调用方提示忙）。
-func (s *Scheduler) tryAcquireBatch(who string) bool {
-	if s.batchMu.TryLock() {
-		return true
+// 日志带「正在执行「…」」：checkin=true（被拒的是全量签到）时附结束后要不要
+// 重新手动触发的结论——占用方含签到族则本轮已被覆盖，否则提示重新触发。
+func (s *Scheduler) tryAcquireBatch(who string, checkin bool) bool {
+	ok, note := s.batch.TryAcquire(batchgate.Hold{Name: who, Checkin: checkin})
+	if !ok {
+		log.Printf("scheduler: %s 本轮跳过（闸门互斥），%s", who, note)
 	}
-	log.Printf("scheduler: 批量任务执行中，%s 本轮跳过（闸门互斥）", who)
-	return false
+	return ok
 }
+
+// CheckinBusy 全量签到入口的忙态探测（面板 409 提示用）：
+// 空闲返回 (false, "")；占用返回 (true, 含占用方名与签到覆盖结论的提示)。
+func (s *Scheduler) CheckinBusy() (bool, string) { return s.batch.CheckinBusyNote() }
 
 // RunCheckinNow 立即对所有账号执行签到 + 余额刷新 + 解冻（面板手动入口）。
 // 全局批量闸门：其他批量任务（定时族/余额 ticker/连点）执行中时直接拒绝，
@@ -501,14 +541,14 @@ func (s *Scheduler) tryAcquireBatch(who string) bool {
 // 末尾追加连登管家（streak.go）：可兑换档位自动兑换 + 抽奖次数自动抽完——
 // 连登兑换按天数解锁，挂在每日签到后即「到天数那天自动完成兑换→抽奖闭环」。
 func (s *Scheduler) RunCheckinNow() {
-	if !s.tryAcquireBatch("手动签到") {
+	if !s.tryAcquireBatch("手动签到", true) {
 		return
 	}
-	defer s.batchMu.Unlock()
+	defer s.batch.Release()
 	s.doCheckin()
 }
 
-// doCheckin 签到遍历本体（调用方必须已持有 batchMu）：定时槽走 runBatch→本函数，
+// doCheckin 签到遍历本体（调用方必须已持有 batch 闸门）：定时槽走 runBatch→本函数，
 // 手动走 RunCheckinNow 包装；链式收尾连登管家与渠道签到同锁内执行。
 func (s *Scheduler) doCheckin() {
 	expiringSoon := s.ExpiringSoonWindow()
@@ -567,18 +607,28 @@ func (s *Scheduler) doCheckin() {
 	}
 	s.RunStreakBonusNow()
 	// 渠道签到：主池之外的渠道在同一时点执行各自每日动作（钩子由 main 装配时
-	// 挂载，网关 nil = 渠道关闭 = 无钩子）。每个渠道独立 recover——一个渠道
-	// panic 不能带走整轮签到（渠道包是后集成的，健壮性参差）。
-	// 注意：这里仍在 batchMu 闸门内——渠道 CheckinAll 自带各自的渠道级互斥，
-	// 与本闸门分层（主池批量 vs 渠道批量），不冲突。
+	// 挂载，网关 nil = 渠道关闭 = 无钩子）。渠道之间并行（不同上游互不冲突），
+	// 每渠道独立 recover——一个渠道 panic 不能带走整轮签到。本函数仍在 batch
+	// 闸门内——渠道 CheckinAll 自带各自的渠道级互斥，与本闸门分层（主池批量
+	// vs 渠道批量），不冲突；wg.Wait 保证外层闸门在全部渠道跑完后才释放。
 	s.runChannelCheckins()
 }
 
-// runChannelCheckins 逐个跑渠道签到钩子，把结果摘要写进运行日志。
+// runChannelCheckins 并发跑渠道签到钩子，把结果摘要写进运行日志。
+//
+// 并发模型（2026-10-26，2026-11-14 复核维持）：渠道之间**并行**——各渠道打的是
+// 不同上游（qoder 系列 openapi.qoder*、codearts snap-access、trae/主池各自域），
+// 账号归属渠道独占，跨渠道不存在「同账号被两批交叉」；渠道内**严格串行** +
+// 账号间 stagger.Heavy 分钟级错峰 + 渠道级闸门（各网关 CheckinAll 自带
+// batchgate，手动×定时互斥）。钩子返回单行摘要（成功/失败计数）；逐账号明细由
+// 各网关 CheckinAll 在批内实时落日志（时间戳 = 真实上游调用时刻）——此前攒批
+// 输出导致整批行带同一秒时间戳，被误读成「同秒并发签到」（2026-11-14 整改）。
+// 逐渠道独立 recover：一个渠道 panic 不能带走其他渠道的签到。
 func (s *Scheduler) runChannelCheckins() {
 	s.schedMu.Lock()
 	hooks := s.cfg.ChannelCheckinHooks
 	s.schedMu.Unlock()
+	var wg sync.WaitGroup
 	for _, h := range hooks {
 		if h.Run == nil {
 			continue
@@ -587,13 +637,15 @@ func (s *Scheduler) runChannelCheckins() {
 		if name == "" {
 			name = "channel"
 		}
-		func() {
+		wg.Add(1)
+		go func(name string, run func() []string) {
+			defer wg.Done()
 			defer func() {
 				if r := recover(); r != nil {
 					log.Printf("checkin %s: panic: %v", name, r)
 				}
 			}()
-			lines := h.Run()
+			lines := run()
 			if len(lines) == 0 {
 				log.Printf("checkin %s: 无账号或无结果", name)
 				return
@@ -601,8 +653,9 @@ func (s *Scheduler) runChannelCheckins() {
 			for _, line := range lines {
 				log.Printf("checkin %s: %s", name, line)
 			}
-		}()
+		}(name, h.Run)
 	}
+	wg.Wait()
 }
 
 // RunActivityNow 立即对池内所有可用账号执行一次对话活跃上报（面板手动入口，
@@ -616,10 +669,10 @@ func (s *Scheduler) runChannelCheckins() {
 // RunActivityNow 是无 ctx 的外部入口（面板/测试一次性触发）；排程主循环走
 // runActivity（ctx 取消时立即放弃剩余账号，不等限速睡满）。
 func (s *Scheduler) RunActivityNow() {
-	if !s.tryAcquireBatch("手动活跃上报") {
+	if !s.tryAcquireBatch("手动活跃上报", false) {
 		return
 	}
-	defer s.batchMu.Unlock()
+	defer s.batch.Release()
 	s.runActivity(context.Background())
 }
 
@@ -692,14 +745,14 @@ func (s *Scheduler) checkActivityStreak(a *auth.Auth) bool {
 // 连续 sessionDeadThreshold 次（3 次）才禁用（P0-1：13 个 disabled 号全是历史误判）。
 // 刷新成功 → ClearSessionDead 清计数（错误判定的账号有复活路径）。
 func (s *Scheduler) RunKeepaliveNow() {
-	if !s.tryAcquireBatch("手动保活") {
+	if !s.tryAcquireBatch("手动保活", false) {
 		return
 	}
-	defer s.batchMu.Unlock()
+	defer s.batch.Release()
 	s.doKeepalive()
 }
 
-// doKeepalive 保活遍历本体（调用方必须已持有 batchMu）。
+// doKeepalive 保活遍历本体（调用方必须已持有 batch 闸门）。
 func (s *Scheduler) doKeepalive() {
 	includeDisabled := s.includeDisabledInTasks()
 	first := true
@@ -732,6 +785,47 @@ func (s *Scheduler) doKeepalive() {
 			log.Printf("keepalive %s save: %v", logfmt.Label(st.UID, st.Nickname), err)
 		}
 	}
+	// 主账号池刷完后把渠道账号一起带上（定时与手动两条入口都经过这里，且调用方
+	// 已持有全局 batch 闸门；渠道网关内部另有自己的渠道级闸门，两级分层不嵌套）。
+	s.runChannelKeepalives()
+}
+
+// runChannelKeepalives 并发跑渠道保活钩子，把结果摘要写进运行日志。
+// 渠道之间打的是不同上游，可并行；渠道内部的账号间错峰与渠道级闸门由各网关
+// 自行保证（同 2026-10-26 渠道签到钩子的并发模型）。逐渠道独立 recover，
+// 单个渠道 panic 不影响主池保活结论与其他渠道。
+func (s *Scheduler) runChannelKeepalives() {
+	s.schedMu.Lock()
+	hooks := append([]ChannelCheckinHook(nil), s.cfg.ChannelKeepaliveHooks...)
+	s.schedMu.Unlock()
+	var wg sync.WaitGroup
+	for _, h := range hooks {
+		if h.Run == nil {
+			continue
+		}
+		name := h.Name
+		if name == "" {
+			name = "channel"
+		}
+		wg.Add(1)
+		go func(name string, run func() []string) {
+			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("keepalive %s: panic: %v", name, r)
+				}
+			}()
+			lines := run()
+			if len(lines) == 0 {
+				log.Printf("keepalive %s: 无账号或渠道忙", name)
+				return
+			}
+			for _, line := range lines {
+				log.Printf("keepalive %s: %s", name, line)
+			}
+		}(name, h.Run)
+	}
+	wg.Wait()
 }
 
 // RunBalanceRefreshNow 串行查询余额并更新池内 credits（账号间随机错峰）。
@@ -746,15 +840,31 @@ func (s *Scheduler) doKeepalive() {
 // 但不做签到、不刷新 token——只让"积分"这个观测量保持新鲜。
 // 供两类入口复用：后台周期任务（StartBalanceRefresh）与面板手动全量刷新。
 func (s *Scheduler) RunBalanceRefreshNow() bool {
-	if !s.tryAcquireBatch("余额刷新") {
+	if !s.tryAcquireBatch("余额刷新", false) {
 		return false
 	}
-	defer s.batchMu.Unlock()
+	defer s.batch.Release()
 	s.doBalanceRefresh()
+	s.doChannelBalanceRefresh()
 	return true
 }
 
-// doBalanceRefresh 余额刷新遍历本体（调用方必须已持有 batchMu）。
+// doChannelBalanceRefresh 渠道余额钩子（qoder 等独立账号池），与主池刷新同批执行。
+func (s *Scheduler) doChannelBalanceRefresh() {
+	s.schedMu.Lock()
+	hooks := append([]ChannelCheckinHook(nil), s.cfg.ChannelBalanceHooks...)
+	s.schedMu.Unlock()
+	for _, h := range hooks {
+		if h.Run == nil {
+			continue
+		}
+		for _, line := range h.Run() {
+			log.Printf("balance %s %s", h.Name, line)
+		}
+	}
+}
+
+// doBalanceRefresh 余额刷新遍历本体（调用方必须已持有 batch 闸门）。
 func (s *Scheduler) doBalanceRefresh() {
 	expiringSoon := s.ExpiringSoonWindow()
 	includeDisabled := s.includeDisabledInTasks()
@@ -839,14 +949,14 @@ func (s *Scheduler) SetBalanceInterval(d time.Duration) {
 // 每日刷新再补。供每日定时任务（StartPackageRefresh）与启动预热调用；
 // 面板「积分构成」的实时查询走 panel.packages()（现打上游），两者不共用。
 func (s *Scheduler) RunPackageRefreshNow() {
-	if !s.tryAcquireBatch("积分包刷新") {
+	if !s.tryAcquireBatch("积分包刷新", false) {
 		return
 	}
-	defer s.batchMu.Unlock()
+	defer s.batch.Release()
 	s.doPackageRefresh()
 }
 
-// doPackageRefresh 积分包刷新遍历本体（调用方必须已持有 batchMu）。
+// doPackageRefresh 积分包刷新遍历本体（调用方必须已持有 batch 闸门）。
 func (s *Scheduler) doPackageRefresh() {
 	includeDisabled := s.includeDisabledInTasks()
 	first := true

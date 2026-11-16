@@ -31,9 +31,17 @@ var ErrDailyCountExceeded = errors.New("qoder billing daily count exceeded")
 // Client 上游客户端（流式长连接不带总超时，空闲由调用方 ctx 约束）。
 type Client struct {
 	HTTP    *http.Client
-	Base    string // https://api2.qoder.sh（推理网关）
+	Base    string // https://api2.qoder.sh（IDE agent 推理网关）
+	CLIBase string // https://api2-v2.qoder.sh（CLI 模型服务器，OpenAI 兼容）
 	OpenAPI string // https://openapi.qoder.sh
 	OAuth   OAuthConfig
+	// UserAgent 对话链出站 UA 覆盖（config qoder.user_agent）；空 = 渠道默认 "node"。
+	UserAgent string
+}
+
+// profile 渠道变体（UserAgent 配置覆盖对话链 UA，其余保持 ProfileQoder 默认）。
+func (c *Client) profile() cosy.Profile {
+	return cosy.ProfileQoder().WithUserAgent(c.UserAgent)
 }
 
 // NewClient 生产默认。
@@ -54,6 +62,7 @@ func NewClient() *Client {
 	return &Client{
 		HTTP:    &http.Client{Transport: tr},
 		Base:    profile.GatewayBase,
+		CLIBase: CLIBaseDefault,
 		OpenAPI: profile.OpenAPIBase,
 		OAuth:   oc,
 	}
@@ -134,7 +143,7 @@ func (c *Client) doChat(ctx context.Context, acct *cosy.Account, cr *Cred, opts 
 	}
 	encoded := cosy.EncodeBody(rawBody)
 
-	profile := cosy.ProfileQoder()
+	profile := c.profile()
 	rawURL := c.Base + cosy.ChatPath
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rawURL, bytes.NewReader(encoded))
 	if err != nil {
@@ -180,7 +189,7 @@ func (c *Client) FetchModels(acct *cosy.Account, cr *Cred) ([]modelEntry, error)
 	if cr.DT == "" {
 		return nil, fmt.Errorf("no access token")
 	}
-	profile := cosy.ProfileQoder()
+	profile := c.profile()
 	rawURL := c.Base + cosy.ModelsPath
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()

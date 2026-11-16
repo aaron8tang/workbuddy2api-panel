@@ -24,6 +24,9 @@ type Config struct {
 	SoftCooldown time.Duration
 	ErrThreshold int
 	ErrCooldown  time.Duration
+	// UserAgent 出站 UA 覆盖（config officeace.user_agent）；空 = 不设 UA 头
+	//（Go http 默认）。对话链与控制面（V11 签名头组）统一注入。
+	UserAgent string
 }
 
 // Gateway 门面。
@@ -60,7 +63,7 @@ func New(cfg Config) *Gateway {
 		cfg.ErrCooldown = 5 * time.Minute
 	}
 	g := &Gateway{
-		cfg: cfg, upstream: NewUpstream(), authDir: cfg.AuthDir,
+		cfg: cfg, upstream: func() *Upstream { up := NewUpstream(); up.UserAgent = cfg.UserAgent; return up }(), authDir: cfg.AuthDir,
 		cooled: map[string]time.Time{}, errCnt: map[string]int{},
 		logins: map[string]*LoginFlow{},
 	}
@@ -759,8 +762,10 @@ type CheckinResult struct {
 	Msg string `json:"msg,omitempty"`
 }
 
-// CheckinAll 全部账号领奖励（签到）。纯函数形态——面板端点与 scheduler 自动签到
-// 共用同一份逻辑（此前逻辑内联在 HTTP handler 里，scheduler 无法复用）。
+// CheckinAll 全部账号领奖励（签到）。面板端点与 scheduler 自动签到共用同一份
+// 逻辑（此前逻辑内联在 HTTP handler 里，scheduler 无法复用）。每账号完成**立即
+// 落一行日志**（时间戳 = 真实上游调用时刻）：此前整批攒到最后输出，各行带同一秒
+// 时间戳，被误读成「同秒并发签到」（2026-11-14 整改）。
 func (g *Gateway) CheckinAll() []CheckinResult {
 	if !g.checkinMu.TryLock() {
 		log.Printf("[officeace] checkin: 批量签到执行中，本次触发跳过（闸门互斥）")
@@ -821,14 +826,61 @@ func (g *Gateway) CheckinAll() []CheckinResult {
 		} else {
 			res.Msg = "今日已领取或无可领奖励"
 		}
+		log.Printf("[officeace] checkin %s", checkinResultLine(res))
 		out = append(out, res)
 	}
 	return out
 }
 
+// checkinResultLine 单账号签到结果 → 日志行（uid: 状态（msg））。批量与手动路径
+// 共用同一份状态文案。
+func checkinResultLine(r CheckinResult) string {
+	status := "失败"
+	if r.OK {
+		status = "OK"
+	}
+	line := r.UID + ": " + status
+	if r.Msg != "" {
+		line += "（" + r.Msg + "）"
+	}
+	return line
+}
+
+// CheckinLogLines 全部账号领奖励并返回单行摘要。逐账号明细已由 CheckinAll 实时
+// 落日志（时间戳 = 真实调用时刻），本函数只给 scheduler 钩子一个完成信号，不再
+// 逐行重复输出。nil = 渠道忙（已自行落日志）或无账号。
+func (g *Gateway) CheckinLogLines() []string {
+	results := g.CheckinAll()
+	if len(results) == 0 {
+		return nil
+	}
+	var okN, failN int
+	for _, r := range results {
+		if r.OK {
+			okN++
+		} else {
+			failN++
+		}
+	}
+	return []string{fmt.Sprintf("完成 %d 账号：OK %d / 失败 %d", len(results), okN, failN)}
+}
+
 // CheckinHandler POST /panel/api/officeace/checkin —— 全部账号领奖励（签到）。
+// 2026-10-25 后台化：账号间分钟级错峰（stagger.Heavy）后同步等待会把浏览器
+// fetch 挂死数分钟——后台执行、立即返回，结果由 CheckinAll 逐账号实时落运行日志
+//（前端轮询日志区）。
 func (g *Gateway) CheckinHandler(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"results": g.CheckinAll()})
+	go func() {
+		lines := g.CheckinLogLines()
+		if len(lines) == 0 {
+			log.Printf("[officeace] checkin: 无账号或渠道忙")
+			return
+		}
+		for _, line := range lines {
+			log.Printf("[officeace] checkin 摘要 %s", line)
+		}
+	}()
+	writeJSON(w, http.StatusOK, map[string]any{"started": true})
 }
 
 // ModelsRefreshHandler POST /panel/api/officeace/models/refresh

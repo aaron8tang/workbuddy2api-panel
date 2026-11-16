@@ -1,8 +1,8 @@
-// Package qoderwork 实现 QoderWork（qoder.com.cn）渠道：
+﻿// package qodercn 实现 QoderCN（qoder.com.cn）渠道：
 // COSY 签名对话（internal/cosy 共用底座）+ 设备凭证生命周期 + 账号池网关。
-// 移植自 thirdparty/qoderwork/qoderwork2api-main（cred/upstream/server），
+// 移植自 thirdparty/QoderCN/QoderCN2api-main（cred/upstream/server），
 // 机器指纹统一改由 cosy.Account 持有（落池 state.json）。
-package qoderwork
+package qodercn
 
 import (
 	"bytes"
@@ -105,9 +105,13 @@ func ParseCred(raw []byte, src ...string) (*Cred, error) {
 		return nil, fmt.Errorf("missing dt/drt in %s", where)
 	}
 	if c.UID == "" {
-		// 兜底：从文件名 qoderwork-<uid>.json 提取
-		if strings.HasPrefix(filepath.Base(where), "qoderwork-") && strings.HasSuffix(where, ".json") {
-			c.UID = strings.TrimSuffix(strings.TrimPrefix(filepath.Base(where), "qoderwork-"), ".json")
+		// 兜底：从文件名提取（qodercn-<uid>.json 新名 / qoderwork-<uid>.json 旧名均认）。
+		base := filepath.Base(where)
+		for _, prefix := range []string{"qodercn-", "qoderwork-"} {
+			if strings.HasPrefix(base, prefix) && strings.HasSuffix(base, ".json") {
+				c.UID = strings.TrimSuffix(strings.TrimPrefix(base, prefix), ".json")
+				break
+			}
 		}
 	}
 	if c.UID == "" {
@@ -131,18 +135,31 @@ func LoadFile(path string) (*Cred, error) {
 	return ParseCred(raw, path)
 }
 
-// LoadDir 扫描目录下 qoderwork*.json，跳过解析失败的。
+// LoadDir 扫描目录下 qodercn*.json 与**历史命名** qoderwork*.json（渠道 2026-11-01
+// 由 QoderWork 更名 QoderCN，旧凭证文件名不变仍可加载——账号 uid 不变、落盘不动；
+// Save/FilePath 只写新名，刷新后自然迁移，旧文件由用户手动清理或永久共存），
+// 跳过解析失败的。
 func LoadDir(dir string) ([]*Cred, error) {
-	files, err := filepath.Glob(filepath.Join(dir, "qoderwork*.json"))
+	files, err := filepath.Glob(filepath.Join(dir, "qodercn*.json"))
 	if err != nil {
 		return nil, err
 	}
+	// 旧名兜底（去重：同 uid 只认新名文件——先读旧名，新名存在时覆盖）。
+	legacy, lerr := filepath.Glob(filepath.Join(dir, "qoderwork*.json"))
+	if lerr == nil {
+		files = append(files, legacy...)
+	}
 	var out []*Cred
+	seen := map[string]bool{}
 	for _, f := range files {
 		c, err := LoadFile(f)
 		if err != nil {
 			continue
 		}
+		if seen[c.UID] {
+			continue
+		}
+		seen[c.UID] = true
 		out = append(out, c)
 	}
 	return out, nil
@@ -150,7 +167,7 @@ func LoadDir(dir string) ([]*Cred, error) {
 
 // FilePath 返回账号凭证的落盘路径。
 func (c *Cred) FilePath(dir string) string {
-	return filepath.Join(dir, "qoderwork-"+c.UID+".json")
+	return filepath.Join(dir, "qodercn-"+c.UID+".json")
 }
 
 // Save 把凭证写回 AuthDir（嵌套形态，面板导入/刷新后持久化）。

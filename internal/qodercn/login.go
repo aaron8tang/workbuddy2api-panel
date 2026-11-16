@@ -1,12 +1,12 @@
-// login.go QoderWork 设备授权登录（PKCE）：浏览器打开 qoder.com.cn/device/
+﻿// login.go QoderCN 设备授权登录（PKCE）：浏览器打开 qoder.com.cn/device/
 // selectAccounts 完成登录授权 → 轮询 openapi.qoder.com.cn/api/v1/deviceToken/poll
 // 拿设备令牌对（dt-/drt-）→ 落凭证入池。
 //
-// 端点与参数来源：thirdparty/qoderwork/qoderwork2api-main/internal/server/
+// 端点与参数来源：thirdparty/QoderCN/QoderCN2api-main/internal/server/
 // user_api.go（oauthWebsiteCN/oauthClientID/oauthRedirectURI/deviceTokenPoll 实测
-// 可用形态）。qoderwork 的 client_id 与 qoder 渠道不同（CN 官网 CLI 应用），
+// 可用形态）。QoderCN 的 client_id 与 qoder 渠道不同（CN 官网 CLI 应用），
 // redirect_uri 仅页面回跳 deep link 用，轮询只认 nonce+verifier。
-package qoderwork
+package qodercn
 
 import (
 	"crypto/rand"
@@ -24,7 +24,7 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/cosy"
 )
 
-// CN 侧 OAuth 常量（qoderwork2api 实测：client_id 是 CN 官网 CLI 应用）。
+// CN 侧 OAuth 常量（QoderCN2api 实测：client_id 是 CN 官网 CLI 应用）。
 const (
 	oauthWebsiteCN = "https://qoder.com.cn"
 	oauthOpenapiCN = "https://openapi.qoder.com.cn"
@@ -35,7 +35,7 @@ const (
 const LoginTTL = 10 * time.Minute
 
 // ErrAuthPending 浏览器侧尚未完成授权（轮询 404/202）。
-var ErrAuthPending = errors.New("qoderwork authorization pending")
+var ErrAuthPending = errors.New("qodercn authorization pending")
 
 // LoginTransaction 一次设备授权事务。Verifier 是私有半边，不下发浏览器。
 type LoginTransaction struct {
@@ -106,7 +106,7 @@ type pollResult struct {
 // 成功返回凭证（补齐机器指纹与昵称）。
 func PollLogin(tx *LoginTransaction) (*Cred, error) {
 	if tx == nil {
-		return nil, errors.New("qoderwork login transaction is missing")
+		return nil, errors.New("qodercn login transaction is missing")
 	}
 	query := url.Values{}
 	query.Set("nonce", tx.Nonce)
@@ -133,11 +133,11 @@ func PollLogin(tx *LoginTransaction) (*Cred, error) {
 		return nil, err
 	}
 	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("qoderwork poll http %d: %.200s", resp.StatusCode, raw)
+		return nil, fmt.Errorf("qodercn poll http %d: %.200s", resp.StatusCode, raw)
 	}
 	var tok pollResult
 	if err := json.Unmarshal(raw, &tok); err != nil {
-		return nil, fmt.Errorf("qoderwork poll undecodable: %w", err)
+		return nil, fmt.Errorf("qodercn poll undecodable: %w", err)
 	}
 	dt := strings.TrimSpace(tok.Token)
 	if dt == "" {

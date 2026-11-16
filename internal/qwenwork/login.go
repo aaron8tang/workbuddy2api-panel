@@ -1,11 +1,15 @@
-// login.go 千问办公设备授权登录（PKCE）：浏览器打开 qoder.com.cn/device/
-// selectAccounts 完成登录授权 → 轮询 openapi.qoder.com.cn/api/v1/deviceToken/
-// poll 拿 JWT + refresh token → 换算为 auth-v2.dat 形态凭证入池。
+// login.go 千问办公设备授权登录（PKCE）：浏览器打开 gateway.qwenwork.cn/device/
+// selectAccounts（302 → qwenwork.cn/oauth2/auth → /biz/signin 登录页）完成授权 →
+// 轮询 gateway.qwenwork.cn/api/v1/deviceToken/poll 拿 dt- token + refresh token →
+// 换算为 auth-v2.dat 形态凭证入池。
 //
-// 依据：CN CLI（qoderclicn）桌面端登录即走 qoder.com.cn 授权页 + CN openapi
-// 签发（凭证 JWT 由 openapi 签发、refresh 走 deviceToken/refresh，见 cred.go
-// EnsureDT 注释）；本文件把该流程搬到网关侧，替代「桌面端解密 auth-v2.dat 导入」。
-// client_id 复用 qoderwork CN CLI 应用（同一 openapi 域签发体系，实测同页授权）。
+// 依据（2026-11-02 客户端运行日志 + 探针实测）：千问办公客户端 authBase =
+// openApiBase = gateway.qwenwork.cn，client_id = e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb，
+// redirect = qwenwork-cn://。gateway 域是**独立签发体系**——openapi.qoder.com.cn
+// 签发的 dt 打 gateway 域全部 401（反之亦然）；积分/账户上下文
+// /api/v1/adapter/user/account-context、/api/v1/adapter/user/wallets 都在 gateway
+// 域，必须用 gateway 签发的 token。注意与 QoderCN（openapi.qoder.com.cn 体系）
+// 完全不同源，虽然 client_id 曾同值也不能混用。
 package qwenwork
 
 import (
@@ -24,11 +28,11 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/cosy"
 )
 
-// CN 侧 OAuth 常量（与 qoderwork 共用 CN openapi 签发体系）。
+// 千问办公 gateway 签发体系常量（2026-11-02 客户端日志实锤）。
 const (
-	oauthWebsiteCN = "https://qoder.com.cn"
-	oauthOpenapiCN = "https://openapi.qoder.com.cn"
-	oauthClientID  = "1c5e33e1-364d-4ce6-b02c-acaa81274a5c"
+	oauthGatewayCN = "https://gateway.qwenwork.cn"
+	oauthClientID  = "e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb"
+	oauthRedirect  = "qwenwork-cn://"
 )
 
 // LoginTTL 授权事务有效期。
@@ -81,9 +85,9 @@ func StartLogin() (*LoginTransaction, error) {
 	query.Set("nonce", nonce)
 	query.Set("machine_id", machineID)
 	query.Set("client_id", oauthClientID)
-	query.Set("redirect_uri", "qoder-work-cn://")
+	query.Set("redirect_uri", oauthRedirect)
 	return &LoginTransaction{
-		VerifyURL: oauthWebsiteCN + "/device/selectAccounts?" + query.Encode(),
+		VerifyURL: oauthGatewayCN + "/device/selectAccounts?" + query.Encode(),
 		Nonce:     nonce,
 		Verifier:  verifier,
 		MachineID: machineID,
@@ -113,7 +117,7 @@ func PollLogin(tx *LoginTransaction) (*Cred, error) {
 	query.Set("nonce", tx.Nonce)
 	query.Set("verifier", tx.Verifier)
 	query.Set("challenge_method", "S256")
-	endpoint := oauthOpenapiCN + "/api/v1/deviceToken/poll?" + query.Encode()
+	endpoint := oauthGatewayCN + "/api/v1/deviceToken/poll?" + query.Encode()
 	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
@@ -162,6 +166,7 @@ func PollLogin(tx *LoginTransaction) (*Cred, error) {
 		}
 	}
 	// 身份兜底：poll 不带昵称时用 userinfo 补（失败不阻塞导入）。
+	// gateway 签发的 token 配 gateway 域 userinfo（同签发体系，Client.Base 已是 gateway 域）。
 	cr.UID = strings.TrimSpace(tok.UserID)
 	if cr.UID == "" {
 		cr.UID = tx.Nonce

@@ -156,7 +156,7 @@ func (p *Panel) fitGroupEfforts(groups []modelgroup.Group) []effortFix {
 //
 // 数据源与 /panel/api/models 的 EffortListing 同口径（远端权威 ∪ 静态兜底）：
 //   - cn/global：Upstream effort 探测快照，remote 权威优先、缺失落产品静态表
-//   - trae/qoder/qoderwork/qwenwork：**产品静态表只覆盖 cn/global 两域**，
+//   - trae/qoder/qodercn/qwenwork：**产品静态表只覆盖 cn/global 两域**，
 //     这三族没有自己的档位表，且不能拿 CN 表按裸名套（trae:glm-5.2 与
 //     cn:glm-5.2 是不同上游、能力未必相同）→ 返回空 = 能力不可知，
 //     自动更正跳过（保留用户原配置，不凭猜测改写）。
@@ -181,7 +181,7 @@ func splitRealm(entry string) (realm, bare string) {
 		return "cn", entry
 	}
 	switch prefix := entry[:idx]; prefix {
-	case "cn", "global", "trae", "qoder", "qoderwork", "qwenwork":
+	case "cn", "global", "trae", "qoder", "qodercn", "qwenwork":
 		return prefix, entry[idx+1:]
 	}
 	return "cn", entry

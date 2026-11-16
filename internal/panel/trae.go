@@ -24,6 +24,7 @@ func (p *Panel) traeRoutes() {
 	p.mux.HandleFunc("POST /panel/api/trae/accounts/{uid}/refresh", p.withAuth(g.RefreshHandler))
 	p.mux.HandleFunc("GET /panel/api/trae/accounts/{uid}/json", p.withAuth(g.JSONHandler))
 	p.mux.HandleFunc("POST /panel/api/trae/accounts/{uid}/credits", p.withAuth(g.CreditsHandler))
+	p.mux.HandleFunc("POST /panel/api/trae/accounts/{uid}/checkin", p.withAuth(g.CheckinOneHandler))
 	p.mux.HandleFunc("POST /panel/api/trae/login", p.withAuth(g.LoginStartHandler))
 	p.mux.HandleFunc("GET /panel/api/trae/login/result", p.withAuth(g.LoginResultHandler))
 	p.mux.HandleFunc("POST /panel/api/trae/login/cancel", p.withAuth(g.LoginCancelHandler))
@@ -31,7 +32,7 @@ func (p *Panel) traeRoutes() {
 }
 
 // traeStatus 渠道总览（前端区块头渲染用）：enabled（网关已装配）+ servable
-//（存在可服务账号）+ accounts（复用 Gateway 脱敏列表，免二次请求）+
+// （存在可服务账号）+ accounts（复用 Gateway 脱敏列表，免二次请求）+
 // account_order（手工顺序，↑↓ 移动后前端重排展示用）。
 func (p *Panel) traeStatus(w http.ResponseWriter, r *http.Request) {
 	g := p.cfg.Trae

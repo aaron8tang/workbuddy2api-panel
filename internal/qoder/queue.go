@@ -1,4 +1,4 @@
-﻿// queue.go Qoder 模型排队协议（复刻 Qoder CN 桌面端 qoder-worker-runtime.obf.mjs
+// queue.go Qoder 模型排队协议（复刻 Qoder CN 桌面端 qoder-worker-runtime.obf.mjs
 // 的 [ModelQueue] 实现）：
 //   - 流内 10605 错误帧（isQueued:true）≠ 错误，是「请求已进入模型队列」；
 //     服务端为请求体里的 request_set_id 建 lease
@@ -243,7 +243,7 @@ func (c *Client) queueStatus(ctx context.Context, acct *cosy.Account, cr *Cred, 
 	if err != nil {
 		return queueInfo{}, err
 	}
-	if err := sess.ApplyHeaders(req, cosy.ProfileQoder(), cosy.HeaderParams{
+	if err := sess.ApplyHeaders(req, c.profile(), cosy.HeaderParams{
 		RawURL:    rawURL,
 		UID:       acct.UID,
 		OrgID:     cr.OrgID,
@@ -292,7 +292,7 @@ func (c *Client) FinishRequest(ctx context.Context, acct *cosy.Account, cr *Cred
 	if err != nil {
 		return err
 	}
-	if err := sess.ApplyHeaders(req, cosy.ProfileQoder(), cosy.HeaderParams{
+	if err := sess.ApplyHeaders(req, c.profile(), cosy.HeaderParams{
 		Body:      body,
 		RawURL:    rawURL,
 		UID:       acct.UID,

@@ -84,6 +84,9 @@ func newTransport() *http.Transport {
 		MaxIdleConnsPerHost:   maxIdleConnsPerHost,
 		IdleConnTimeout:       idleConnTimeout,
 		ResponseHeaderTimeout: responseHeaderTimeout,
+		// 支持通过环境变量（HTTP_PROXY/HTTPS_PROXY/NO_PROXY）配置出站代理
+		// （PR #223）：无代理环境变量时等价直连，不影响原有行为。
+		Proxy: http.ProxyFromEnvironment,
 	}
 }
 

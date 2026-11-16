@@ -1,4 +1,4 @@
-package main
+﻿package main
 
 import (
 	"encoding/json"
@@ -768,6 +768,44 @@ func TestUpstreamUserAgentConfig(t *testing.T) {
 	}
 	if c3.Upstream.UserAgent != "EnvAgent/9" {
 		t.Errorf("env user_agent=%q want EnvAgent/9", c3.Upstream.UserAgent)
+	}
+}
+
+// TestChannelUserAgentConfig 各渠道 user_agent 段解析回归（2026-10-28）：
+// qoder/QoderCN/qwenwork（CosyChannel 共用段）+ codearts/officeace/autoclaw/doubao，
+// 空缺省 = 渠道内置默认（空串语义）。
+func TestChannelUserAgentConfig(t *testing.T) {
+	dir := t.TempDir()
+	fp := filepath.Join(dir, "c.json")
+	os.WriteFile(fp, []byte(`{
+		"qoder":       {"user_agent": "QA/1"},
+		"qoderwork":   {"user_agent": "QWA/1"},
+		"qwenwork":    {"user_agent": "QNA/1"},
+		"codearts":    {"user_agent": "CA/1"},
+		"officeace":   {"user_agent": "OA/1"},
+		"autoclaw":    {"user_agent": "AC/1"},
+		"doubao":      {"user_agent": "DB/1"}
+	}`), 0o600)
+	c, err := Load(fp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, got, want string }{
+		{"qoder", c.Qoder.UserAgent, "QA/1"},
+		{"qodercn", c.QoderCN.UserAgent, "QWA/1"},
+		{"qwenwork", c.QwenWork.UserAgent, "QNA/1"},
+		{"codearts", c.CodeArts.UserAgent, "CA/1"},
+		{"officeace", c.OfficeAce.UserAgent, "OA/1"},
+		{"autoclaw", c.AutoClaw.UserAgent, "AC/1"},
+		{"doubao", c.Doubao.UserAgent, "DB/1"},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s.user_agent = %q want %q", tc.name, tc.got, tc.want)
+		}
+	}
+	// 缺省空 = 渠道内置默认。
+	if c2, err := Load(""); err != nil || c2.CodeArts.UserAgent != "" || c2.Qoder.UserAgent != "" {
+		t.Errorf("default channel user_agent should be empty (err=%v)", err)
 	}
 }
 

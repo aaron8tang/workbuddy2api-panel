@@ -23,6 +23,14 @@ type Client struct {
 	HTTP    *http.Client
 	Base    string // https://gateway.qwenwork.cn
 	OpenAPI string // https://openapi.qoder.com.cn（deviceToken/refresh）
+	// UserAgent 对话/控制面出站 UA 覆盖（config qwenwork.user_agent）；
+	// 空 = 渠道默认 "undici"。
+	UserAgent string
+}
+
+// profile 渠道变体（UserAgent 配置覆盖对话/控制面 UA，其余保持 ProfileQwenWork 默认）。
+func (c *Client) profile() cosy.Profile {
+	return cosy.ProfileQwenWork().WithUserAgent(c.UserAgent)
 }
 
 // NewClient 生产默认。
@@ -62,7 +70,7 @@ func (c *Client) ChatForward(acct *cosy.Account, cr *Cred, openaiMessages []map[
 	}
 	encoded := cosy.EncodeBody(rawBody)
 
-	profile := cosy.ProfileQwenWork()
+	profile := c.profile()
 	rawURL := c.Base + cosy.ChatPath
 	req, err := http.NewRequest(http.MethodPost, rawURL, bytes.NewReader(encoded))
 	if err != nil {
@@ -110,6 +118,8 @@ type DynamicModel struct {
 	IsDefault      bool     `json:"is_default"`
 	MaxInputTokens int64    `json:"max_input_tokens"`
 	PriceFactor    *float64 `json:"price_factor"`
+	// Tags 上游运营标签（is_free 等，透出到面板模型页，2026-11-01 补）。
+	Tags []string `json:"tags,omitempty"`
 }
 
 // FetchModels 拉取模型目录（COSY 签名 GET，签名 body 恒为空串）。
@@ -117,7 +127,7 @@ func (c *Client) FetchModels(acct *cosy.Account, cr *Cred) ([]DynamicModel, erro
 	if cr.Token == "" {
 		return nil, fmt.Errorf("no access token")
 	}
-	profile := cosy.ProfileQwenWork()
+	profile := c.profile()
 	rawURL := c.Base + cosy.ModelsPath
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -154,19 +164,30 @@ func (c *Client) FetchModels(acct *cosy.Account, cr *Cred) ([]DynamicModel, erro
 	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
 		return nil, fmt.Errorf("models parse: %w", err)
 	}
+	// 场景选择：gateway 体系（qwenwork）模型目录在 **qwork** 场景（2026-11-02
+	// 实测：{"chat":[],"qwork":[flash,pro,qwen3.8-max-preview],...}）；
+	// qoder 体系目录在 chat 场景。chat 优先、qwork 回退。
 	sceneRaw, ok := env["chat"]
-	if !ok {
+	if !ok || len(sceneRaw) <= 4 { // "[]" 或缺失 → 尝试 qwork
+		sceneRaw, ok = env["qwork"], env["qwork"] != nil && len(env["qwork"]) > 4
+	}
+	if !ok || len(sceneRaw) <= 4 {
 		var inner map[string]json.RawMessage
 		if data, has := env["data"]; has && json.Unmarshal(data, &inner) == nil {
-			sceneRaw, ok = inner["chat"]
+			if c2 := inner["chat"]; len(c2) > 4 {
+				sceneRaw, ok = c2, true
+			} else if q2 := inner["qwork"]; len(q2) > 4 {
+				sceneRaw, ok = q2, true
+			}
 		}
 	}
-	if !ok {
-		return nil, fmt.Errorf("no chat scene in models response")
+	sceneName := "chat/qwork"
+	if !ok || len(sceneRaw) <= 4 {
+		return nil, fmt.Errorf("no enabled chat/qwork scene in models response")
 	}
 	var models []DynamicModel
 	if err := json.Unmarshal(sceneRaw, &models); err != nil {
-		return nil, fmt.Errorf("chat scene parse: %w", err)
+		return nil, fmt.Errorf("%s scene parse: %w", sceneName, err)
 	}
 	enabled := make([]DynamicModel, 0, len(models))
 	for _, m := range models {
@@ -181,7 +202,8 @@ func (c *Client) FetchModels(acct *cosy.Account, cr *Cred) ([]DynamicModel, erro
 }
 
 // ---------------------------------------------------------------------------
-// 控制面 API（Bearer JWT，网关域）
+// 控制面 API（Bearer token，全部挂 gateway.qwenwork.cn——gateway 是千问办公
+// 独立签发体系，账户/积分/套餐端点都在这个域）。
 // ---------------------------------------------------------------------------
 
 func (c *Client) get(path, token string) (*http.Response, error) {
@@ -189,7 +211,7 @@ func (c *Client) get(path, token string) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	cosy.ApplyControlHeaders(req, cosy.ProfileQwenWork(), token, false)
+	cosy.ApplyControlHeaders(req, c.profile(), token, false)
 	return c.HTTP.Do(req)
 }
 
@@ -198,9 +220,14 @@ func readBody(resp *http.Response) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 }
 
-// QuotaUsage 查询积分余额（端点随套餐可能缺位——404 视为未知而非错误）。
+// QuotaUsage 查询千问办公积分余额（客户端实际用的账户上下文端点）。
+// 实测响应形状（2026-11-02，个人免费版）：{"code":"ok","data":{"user":{...},
+// "plan":{...},"quota":{"total":null,"used":null,"remaining":2100,
+// "exceeded":false},...}}——quota 块是**扁平标量**（remaining/exceeded 直接在
+// quota 下），与 qodercn 的 userQuota/addOnQuota 桶形不同。兼容两种形状：
+// 扁平 remaining 优先，其次 userQuota/addOnQuota 桶（premium/企业形态）。
 func (c *Client) QuotaUsage(token string) (remain int64, known bool, err error) {
-	resp, err := c.get("/api/v2/quota/usage", token)
+	resp, err := c.get("/api/v1/adapter/user/account-context?include=user,plan,quota,page,data_sharing", token)
 	if err != nil {
 		return 0, false, err
 	}
@@ -214,19 +241,64 @@ func (c *Client) QuotaUsage(token string) (remain int64, known bool, err error) 
 	if resp.StatusCode >= 400 {
 		return 0, false, fmt.Errorf("quota http %d: %.200s", resp.StatusCode, raw)
 	}
+	// adapter 响应外层包 code/data（unwrapAdapterResponse 口径），解 data 块。
 	var q struct {
-		UserQuota struct {
-			Remaining float64 `json:"remaining"`
-		} `json:"userQuota"`
-		AddOnQuota struct {
-			Remaining float64 `json:"remaining"`
-		} `json:"addOnQuota"`
-		IsQuotaExceeded bool `json:"isQuotaExceeded"`
+		Data *struct {
+			Quota *struct {
+				Remaining *float64 `json:"remaining"` // 扁平标量（个人版）
+				Exceeded  *bool    `json:"exceeded"`
+				UserQuota *struct {
+					Remaining float64 `json:"remaining"`
+				} `json:"userQuota"` // 桶形（premium/企业形态兜底）
+				AddOnQuota *struct {
+					Remaining float64 `json:"remaining"`
+				} `json:"addOnQuota"`
+				IsQuotaExceeded bool `json:"isQuotaExceeded"`
+			} `json:"quota"`
+			UserQuota *struct {
+				Remaining float64 `json:"remaining"`
+			} `json:"userQuota"` // normalizeAccountContext 平铺形态兜底
+			AddOnQuota *struct {
+				Remaining float64 `json:"remaining"`
+			} `json:"addOnQuota"`
+			IsQuotaExceeded bool `json:"isQuotaExceeded"`
+		} `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &q); err != nil {
 		return 0, false, fmt.Errorf("quota parse: %w", err)
 	}
-	return int64(q.UserQuota.Remaining + q.AddOnQuota.Remaining), true, nil
+	if q.Data == nil || q.Data.Quota == nil {
+		// quota 块缺位（极端形态）：响应里确实没有 quota 则视为未知。
+		if !bytes.Contains(raw, []byte(`"quota"`)) {
+			return 0, false, nil
+		}
+		return 0, false, fmt.Errorf("quota block missing in account-context response")
+	}
+	qt := q.Data.Quota
+	if qt.Remaining != nil {
+		return int64(*qt.Remaining), true, nil
+	}
+	if qt.UserQuota != nil || qt.AddOnQuota != nil {
+		var sum float64
+		if qt.UserQuota != nil {
+			sum += qt.UserQuota.Remaining
+		}
+		if qt.AddOnQuota != nil {
+			sum += qt.AddOnQuota.Remaining
+		}
+		return int64(sum), true, nil
+	}
+	if q.Data.UserQuota != nil || q.Data.AddOnQuota != nil {
+		var sum float64
+		if q.Data.UserQuota != nil {
+			sum += q.Data.UserQuota.Remaining
+		}
+		if q.Data.AddOnQuota != nil {
+			sum += q.Data.AddOnQuota.Remaining
+		}
+		return int64(sum), true, nil
+	}
+	return 0, false, nil
 }
 
 // UserPlan 套餐名（auth 文件的 planName 兜底在网关侧处理）。

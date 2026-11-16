@@ -15,8 +15,9 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/hwauth"
 )
 
-// chatHeaders 对话请求头（全部参与签名）。
-func chatHeaders(model, sessionID string, benefit bool) [][2]string {
+// chatHeaders 对话请求头（全部参与签名）。ua 非空时加入 User-Agent
+//（config codearts.user_agent；空 = 不设，Go http 默认）。
+func chatHeaders(model, sessionID string, benefit bool, ua string) [][2]string {
 	hs := [][2]string{
 		{"Content-Type", "application/json"},
 		{"Accept", "text/event-stream"},
@@ -30,6 +31,9 @@ func chatHeaders(model, sessionID string, benefit bool) [][2]string {
 		{"model-id", model},
 		{"model-name", model},
 		{"x-model-id", model},
+	}
+	if ua != "" {
+		hs = append(hs, [][2]string{{"User-Agent", ua}}...)
 	}
 	if sessionID != "" {
 		hs = append(hs, [][2]string{{"User-Session-Id", sessionID}}...)
@@ -156,7 +160,7 @@ func (g *Gateway) chatWithAccount(body []byte, model string, stream bool, benefi
 		return nil, nil, err
 	}
 	endpoint := BaseURL + ChatPath
-	signed, err := hwauth.SignSDK(http.MethodPost, endpoint, chatHeaders(model, sessionID, benefit), payload, cred.Signing(), false)
+	signed, err := hwauth.SignSDK(http.MethodPost, endpoint, chatHeaders(model, sessionID, benefit, g.upstream.UserAgent), payload, cred.Signing(), false)
 	if err != nil {
 		return nil, nil, err
 	}

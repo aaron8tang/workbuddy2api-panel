@@ -48,14 +48,14 @@ func travelDay(t time.Time) string {
 // 401/查询失败只跳过该账号本轮（不强刷 token，交 22:00 keepalive）；
 // 账号间限速 travelAccountDelay。
 func (s *Scheduler) RunTravelNow() {
-	if !s.tryAcquireBatch("手动旅行") {
+	if !s.tryAcquireBatch("手动旅行", false) {
 		return
 	}
-	defer s.batchMu.Unlock()
+	defer s.batch.Release()
 	s.doTravel()
 }
 
-// doTravel 旅行遍历本体（调用方必须已持有 batchMu）：定时槽走 runBatch→本函数。
+// doTravel 旅行遍历本体（调用方必须已持有 batch 闸门）：定时槽走 runBatch→本函数。
 func (s *Scheduler) doTravel() {
 	first := true
 	for _, st := range s.cfg.Pool.List() {

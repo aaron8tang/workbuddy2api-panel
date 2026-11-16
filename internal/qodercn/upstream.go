@@ -1,7 +1,7 @@
-// upstream.go QoderWork 上游客户端：COSY 签名对话/模型列表 + Bearer(dt) 控制面 API。
-// 移植自 qoderwork2api internal/upstream/{client,chat,models,cosy}.go，
-// 签名/头铺设/编码收敛到 internal/cosy 共用底座（ProfileQoderWork 变体）。
-package qoderwork
+﻿// upstream.go QoderCN 上游客户端：COSY 签名对话/模型列表 + Bearer(dt) 控制面 API。
+// 移植自 QoderCN2api internal/upstream/{client,chat,models,cosy}.go，
+// 签名/头铺设/编码收敛到 internal/cosy 共用底座（ProfileQoderCN 变体）。
+package qodercn
 
 import (
 	"bytes"
@@ -22,6 +22,14 @@ type Client struct {
 	HTTP    *http.Client
 	Base    string // https://openapi.qoder.com.cn
 	Gateway string // https://gateway.qoder.com.cn
+	// UserAgent 对话/控制面出站 UA 覆盖（config QoderCN.user_agent）；
+	// 空 = 渠道默认 "Go-http-client/2.0"。
+	UserAgent string
+}
+
+// profile 渠道变体（UserAgent 配置覆盖对话/控制面 UA，其余保持 ProfileQoderCN 默认）。
+func (c *Client) profile() cosy.Profile {
+	return cosy.ProfileQoderCN().WithUserAgent(c.UserAgent)
 }
 
 // NewClient 生产默认（180s 超时；连接池 MaxIdleConnsPerHost=20）。
@@ -32,7 +40,7 @@ func NewClient() *Client {
 		IdleConnTimeout:     90 * time.Second,
 		TLSNextProto:        map[string]func(string, *tls.Conn) http.RoundTripper{}, // 强制 HTTP/1.1
 	}
-	p := cosy.ProfileQoderWork()
+	p := cosy.ProfileQoderCN()
 	return &Client{
 		HTTP:    &http.Client{Timeout: 180 * time.Second, Transport: tr},
 		Base:    p.OpenAPIBase,
@@ -42,7 +50,7 @@ func NewClient() *Client {
 
 // identityOf 由账号 + 当前凭证组装 COSY identity（dt/drt 内嵌其中）。
 func identityOf(acct *cosy.Account, cr *Cred) cosy.Identity {
-	p := cosy.ProfileQoderWork()
+	p := cosy.ProfileQoderCN()
 	return cosy.Identity{
 		Name:               cr.Nickname,
 		Aid:                acct.UID,
@@ -74,7 +82,7 @@ func (c *Client) ChatForward(acct *cosy.Account, cr *Cred, openaiMessages []map[
 	if err != nil {
 		return nil, fmt.Errorf("cosy session: %w", err)
 	}
-	if err := sess.ApplyHeaders(req, cosy.ProfileQoderWork(), cosy.HeaderParams{
+	if err := sess.ApplyHeaders(req, c.profile(), cosy.HeaderParams{
 		Body:        encoded,
 		RawURL:      rawURL,
 		UID:         acct.UID,
@@ -105,6 +113,8 @@ type DynamicModel struct {
 	IsVL           bool    `json:"is_vl"`
 	MaxInputTokens int64   `json:"max_input_tokens"`
 	PriceFactor    float64 `json:"price_factor"`
+	// Tags 上游运营标签（is_free 等，透出到面板模型页，2026-11-01 补）。
+	Tags []string `json:"tags,omitempty"`
 }
 
 // FetchModels 拉取上游动态模型列表（COSY 签名 GET，签名 body 恒为空串——
@@ -124,7 +134,7 @@ func (c *Client) FetchModels(acct *cosy.Account, cr *Cred) ([]DynamicModel, erro
 	if err != nil {
 		return nil, fmt.Errorf("cosy session: %w", err)
 	}
-	if err := sess.ApplyHeaders(req, cosy.ProfileQoderWork(), cosy.HeaderParams{
+	if err := sess.ApplyHeaders(req, c.profile(), cosy.HeaderParams{
 		RawURL: rawURL,
 		UID:    acct.UID,
 		Accept: "application/json",
@@ -173,7 +183,7 @@ func (c *Client) get(path, dt string) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	cosy.ApplyControlHeaders(req, cosy.ProfileQoderWork(), dt, false)
+	cosy.ApplyControlHeaders(req, c.profile(), dt, false)
 	return c.HTTP.Do(req)
 }
 
@@ -185,7 +195,7 @@ func (c *Client) post(path, dt string, body []byte) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	cosy.ApplyControlHeaders(req, cosy.ProfileQoderWork(), dt, true)
+	cosy.ApplyControlHeaders(req, c.profile(), dt, true)
 	return c.HTTP.Do(req)
 }
 

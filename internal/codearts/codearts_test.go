@@ -38,6 +38,39 @@ func TestPrepareBodyThinkingOffDropped(t *testing.T) {
 	}
 }
 
+// TestUpsertKeepsOtherAccounts 回归 2026-10-26 实案：新增一个 CodeArts 账号后，
+// 原有账号从面板消失。根因是新增路径把单元素切片喂给「对齐目录」语义的
+// SyncToDir——它会把不在列表里的账号全部删掉（磁盘文件仍在，重启才回来）。
+// 单账号新增必须走 Upsert：只增不删。
+func TestUpsertKeepsOtherAccounts(t *testing.T) {
+	p := NewPool("")
+	old := &Credential{UserID: "old-user", UserName: "old"}
+	p.SyncToDir([]*Credential{old})
+
+	// 模拟新增第二个账号（走 Upsert，即 admitCred / web-login 的现行路径）。
+	p.Upsert(&Credential{UserID: "new-user", UserName: "new"})
+
+	uids := p.UIDs()
+	if len(uids) != 2 {
+		t.Fatalf("新增后应保留原账号，uids=%v", uids)
+	}
+	if p.Get("old-user") == nil {
+		t.Error("原有账号不应被新增操作清除")
+	}
+	if p.Get("new-user") == nil {
+		t.Error("新账号应已入池")
+	}
+
+	// Upsert 同 UID 是更新（凭证轮换），不产生重复条目。
+	p.Upsert(&Credential{UserID: "old-user", UserName: "old-renamed"})
+	if got := len(p.UIDs()); got != 2 {
+		t.Errorf("同 UID Upsert 应更新而非新增，uids=%v", p.UIDs())
+	}
+	if c := p.Get("old-user"); c == nil || c.UserName != "old-renamed" {
+		t.Error("同 UID Upsert 应替换凭证")
+	}
+}
+
 func TestPrepareBodyClampAndToolChoice(t *testing.T) {
 	body := map[string]any{
 		"max_tokens":  float64(128000),

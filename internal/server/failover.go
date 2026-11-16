@@ -13,7 +13,7 @@
 //     子网关一旦写了 200 头（流式已开流）就不可能再换渠道，那种情形照旧透传。
 //
 //  2. 候选模型来源复用**模型组的生效优先级**（groupModelPriority）：组里本来就
-//     写着「每个渠道各用哪个模型」（qoderwork:glm-5.3-flash / cn:glm-5.3 / ...），
+//     写着「每个渠道各用哪个模型」（qodercn:glm-5.3-flash / cn:glm-5.3 / ...），
 //     它是唯一知道「跨渠道该换什么模型」的地方。没有模型组时退化为「同一裸模型名
 //     依次投给其它渠道」。
 //
@@ -70,16 +70,21 @@ func (h *Handler) channelByName(name string) channelChat {
 			return nil
 		}
 		return h.cfg.Qoder
-	case "qoderwork":
-		if h.cfg.QoderWork == nil {
+	case "qodercn":
+		if h.cfg.QoderCN == nil {
 			return nil
 		}
-		return h.cfg.QoderWork
+		return h.cfg.QoderCN
 	case "qwenwork":
 		if h.cfg.QwenWork == nil {
 			return nil
 		}
 		return h.cfg.QwenWork
+	case "loomy":
+		if h.cfg.Loomy == nil {
+			return nil
+		}
+		return h.cfg.Loomy
 	case "codearts":
 		if h.cfg.CodeArts == nil {
 			return nil
@@ -90,11 +95,24 @@ func (h *Handler) channelByName(name string) channelChat {
 			return nil
 		}
 		return h.cfg.OfficeAce
+	case "doubao":
+		if h.cfg.Doubao == nil {
+			return nil
+		}
+		return h.cfg.Doubao
 	case "autoclaw":
 		if h.cfg.AutoClaw == nil {
 			return nil
 		}
 		return h.cfg.AutoClaw
+	case "api":
+		// API 渠道（用户自添加的第三方）：仅用于 servableByName 判可服务；
+		// 转移候选里明确排除（见 failoverCandidates），避免用户自己的免费
+		// token 被静默导向逆向渠道、或反之。
+		if h.cfg.APIChan == nil {
+			return nil
+		}
+		return h.cfg.APIChan
 	}
 	return nil
 }
@@ -162,7 +180,7 @@ func (h *Handler) failoverExcluded(name string) bool {
 // failoverOrder 渠道转移顺序（渠道表的稳定次序；用于无模型组时的退化路径）。
 // cn/global 走主链路，不在此列——主链路轮转在 chatCompletions 内部，无法作为
 // 一个「渠道网关」被调用。
-var failoverOrder = []string{"trae", "qoderwork", "qoder", "qwenwork", "codearts", "officeace", "autoclaw"}
+var failoverOrder = []string{"trae", "qodercn", "qoder", "qwenwork", "codearts", "officeace", "doubao", "autoclaw", "loomy"}
 
 // failoverCandidates 生成本次请求的转移候选（已按优先级排序、已过滤不可用渠道）。
 //
@@ -175,7 +193,7 @@ func (h *Handler) failoverCandidates(grp *modelgroup.Group, curRealm, bareModel 
 	addEntry := func(entry string) {
 		m, eff := modelgroup.SplitEffort(entry)
 		realm, bare := resolveModel(m)
-		if seen[realm] || realm == "cn" || realm == "global" {
+		if seen[realm] || realm == "cn" || realm == "global" || realm == "api" {
 			return
 		}
 		if h.failoverExcluded(realm) {
@@ -228,7 +246,7 @@ func (h *Handler) failoverDispatch(w http.ResponseWriter, r *http.Request, body 
 			attempt = setReasoningEffortField(attempt, c.effort)
 		}
 		log.Printf("INFO: [server] failover %s -> %s (model=%s)", curRealm, c.realm, c.bareModel)
-		if h.tryChannel(c.gw, w, r, attempt, c.bareModel, st) {
+		if h.tryChannel(c.gw, w, r, attempt, c.bareModel, c.realm, st) {
 			return true
 		}
 		log.Printf("WARN: [server] failover %s produced no response, trying next channel", c.realm)
@@ -241,21 +259,34 @@ func (h *Handler) failoverDispatch(w http.ResponseWriter, r *http.Request, body 
 // 判定手段是 captureResponseWriter：各子网关的错误出口不统一（有的写 503 有的
 // 只 return），逐个改代价远大于此；「有没有写过任何字节/状态码」是唯一可靠且
 // 与新渠道无关的区分方式。
+//
+// realm 同时决定外层表格行的去留：trae 自打 "| trae #" 行（外层继续抑制防双行），
+// 其余渠道不自打行——外层行就是它们唯一的请求级运行日志，恢复打印（此前一律
+// 抑制，导致 qodercn 等渠道在面板「运行日志」里完全没有请求级行，只有请求记录）。
+// 用赋值而非置位：转移链 trae→qodercn 时第二次尝试要把它复位回来，让最终
+// 生效渠道的行落下来。
 func (h *Handler) tryChannel(gw channelChat, w http.ResponseWriter, r *http.Request,
-	body []byte, bareModel string, st *chatStat) bool {
-	st.logged = true // 子网关自打表格行，外层抑制防双行记账
+	body []byte, bareModel string, realm string, st *chatStat) bool {
+	st.logged = realm == "trae" // trae 自打表格行，外层抑制防双行记账；其余渠道保留外层行
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	cw := newCaptureResponseWriter(w)
 	gw.ChatCompletions(cw, r, bareModel, func(uid, nick string) {
 		st.uid, st.nick = uid, nick
 	}, st.reportOutcome)
+	// 子网关写出的响应头状态回填表格行（此前恒 0）；reportOutcome 已回传语义
+	// 状态码（SSE 200 流内业务错误 → 502）时不覆盖——语义状态更准。
+	if st.status == 0 {
+		st.status = cw.status
+	}
 	return cw.wrote
 }
 
-// captureResponseWriter 记录「有没有写过响应」，用于在响应头提交前判定能否换渠道。
+// captureResponseWriter 记录「有没有写过响应」与写出的状态码，用于在响应头提交前
+// 判定能否换渠道，并把状态码回填进外层表格行。
 type captureResponseWriter struct {
 	http.ResponseWriter
-	wrote bool
+	wrote  bool
+	status int
 }
 
 func newCaptureResponseWriter(w http.ResponseWriter) *captureResponseWriter {
@@ -264,11 +295,17 @@ func newCaptureResponseWriter(w http.ResponseWriter) *captureResponseWriter {
 
 func (c *captureResponseWriter) WriteHeader(status int) {
 	c.wrote = true
+	if c.status == 0 {
+		c.status = status
+	}
 	c.ResponseWriter.WriteHeader(status)
 }
 
 func (c *captureResponseWriter) Write(b []byte) (int, error) {
 	c.wrote = true
+	if c.status == 0 {
+		c.status = http.StatusOK
+	}
 	return c.ResponseWriter.Write(b)
 }
 

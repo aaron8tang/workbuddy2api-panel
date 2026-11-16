@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
@@ -56,8 +57,37 @@ func growthPending(t upstream.Task) bool {
 }
 
 // tasksScanAll 扫描全部账号：成长任务（未完成+可自动化，含 mp 口径合并）。
-// 只读操作，串行 + 账号间随机错峰（2026-10-23 事故整改：并发扇出是机器人指纹）。
+// 2026-10-25 改两段式：POST 无参=触发后台扫描（立即返回 started）；带
+// collect=1 表示取结果。只读操作，串行 + 账号间随机分钟级错峰（2026-10-23
+// 事故整改：并发扇出是机器人指纹）。
 func (p *Panel) tasksScanAll(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("collect") == "" {
+		if !p.bgStart("scan", p.collectScanAll) {
+			writeErr(w, http.StatusConflict, "已有后台任务在执行，请稍后再试")
+			return
+		}
+		log.Printf("panel: 任务扫描已触发（后台执行）")
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": true})
+		return
+	}
+	bg := p.bgSnapshot()
+	if bg.Kind != "scan" || bg.Running || !bg.Done {
+		writeErr(w, http.StatusConflict, "任务扫描尚未完成")
+		return
+	}
+	v, ok := scanData.Load().(map[string]any)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "暂无扫描结果")
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+// scanData 最近一次扫描结果（bgStart 单槽保证只有扫描者写）。
+var scanData atomic.Value
+
+// collectScanAll 逐号扫任务并缓存（tasksScanAll 后台段）。
+func (p *Panel) collectScanAll(done func(err string)) {
 	states := p.cfg.Pool.List()
 	items := make([]scanAccountItem, len(states))
 	first := true
@@ -114,7 +144,7 @@ func (p *Panel) tasksScanAll(w http.ResponseWriter, r *http.Request) {
 		pending += len(it.Growth)
 	}
 	log.Printf("panel: 队列扫描完成：全部账号待办 %d 项", pending)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accounts": items, "pending_count": pending})
+	scanData.Store(map[string]any{"ok": true, "accounts": items, "pending_count": pending})
 }
 
 // ---------------------------------------------------------------------------
@@ -149,9 +179,10 @@ func (p *Panel) queue() *queueState {
 	return p.q
 }
 
-// tasksRunQueue 启动执行队列：{concurrency:1-4, growth:bool, school:bool}。
-// 先做一次扫描，把全部待办项排队（growth 按账号内 autoActions 顺序执行，
-// school 逐账号跑闭环），账号内串行、账号间受并发信号量约束。
+// tasksRunQueue 启动执行队列：{concurrency:1-4, growth:bool}。
+// 2026-10-25 改后台执行：扫描段逐号分钟级错峰，同步等待会把浏览器 fetch 挂死
+// 数分钟——整个「扫描+执行」移入后台 goroutine，立即返回 started，前端经
+// tasks/queue 轮询接管进度（含「无可执行待办」也由队列状态透出）。
 func (p *Panel) tasksRunQueue(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Concurrency int  `json:"concurrency"`
@@ -167,22 +198,24 @@ func (p *Panel) tasksRunQueue(w http.ResponseWriter, r *http.Request) {
 	if body.Concurrency > 4 {
 		body.Concurrency = 4
 	}
-	started, total, seq, msg := p.startGrowthQueue(body.Concurrency, body.Growth)
+	started, seq, msg := p.startGrowthQueue(body.Concurrency, body.Growth)
 	switch {
 	case seq == -1:
 		writeErr(w, http.StatusConflict, msg)
 	case !started:
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": false, "message": msg})
+		writeErr(w, http.StatusConflict, msg)
 	default:
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": true, "total": total, "seq": seq})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": true, "seq": seq})
 	}
 }
 
 // startGrowthQueue 扫描全部账号待办并启动队列（HTTP「执行全部待办」与调度器
-// growth 时点共用核心）。返回 (started, total, seq, msg)：seq==-1 表示队列
-// 已在执行（冲突）；started=false 时 msg 为无可执行待办的说明。并发夹取
-// [1,4]；growth 开关同 HTTP 入参语义。
-func (p *Panel) startGrowthQueue(concurrency int, growth bool) (started bool, total int, seq int, msg string) {
+// growth 时点共用核心）。占位 q.running 后立即返回——扫描+执行全在后台
+// goroutine 里：扫描段逐号分钟级错峰（数分钟），同步跑会同时挂死 HTTP 与
+// 调度循环（2026-10-25）。返回 (started, seq, msg)：seq==-1 表示队列已在执行
+// （冲突）；started=false 时 msg 为无可执行待办的说明。并发夹取 [1,4]；
+// growth 开关同 HTTP 入参语义。
+func (p *Panel) startGrowthQueue(concurrency int, growth bool) (started bool, seq int, msg string) {
 	if concurrency < 1 {
 		concurrency = 1
 	}
@@ -193,13 +226,23 @@ func (p *Panel) startGrowthQueue(concurrency int, growth bool) (started bool, to
 	q.mu.Lock()
 	if q.running {
 		q.mu.Unlock()
-		return false, 0, -1, "队列正在执行中（可在任务中心查看进度）"
+		return false, -1, "队列正在执行中（可在任务中心查看进度）"
 	}
-	// 先占位：扫描（数秒级网络耗时）期间若并发再次触发，直接命中上面的 running
+	// 先占位：扫描（分钟级网络耗时）期间若并发再次触发，直接命中上面的 running
 	// 判拒，避免两个 goroutine 同时启动互相覆盖 q.items/q.seq。无待办时回滚。
 	q.running = true
 	q.startedAt = time.Now()
 	q.mu.Unlock()
+
+	go func() {
+		p.growQueueScanAndRun(concurrency, growth)
+	}()
+	return true, 0, ""
+}
+
+// growQueueScanAndRun 队列后台段：扫描待办 → 组装队列 → 执行（或无待办回滚占位）。
+func (p *Panel) growQueueScanAndRun(concurrency int, growth bool) {
+	q := p.queue()
 
 	// 扫描待办（复用扫描逻辑的拉取部分）。串行 + 账号间随机错峰
 	//（2026-10-23 事故整改：并发扇出是机器人指纹）。
@@ -273,29 +316,28 @@ func (p *Panel) startGrowthQueue(concurrency int, growth bool) (started bool, to
 		q.running = false
 		q.startedAt = time.Time{}
 		q.mu.Unlock()
-		return false, 0, 0, "全部账号没有待办任务"
+		return
 	}
 
 	q.mu.Lock()
 	q.items = items
 	q.conc = concurrency
 	q.seq++
-	seq = q.seq
 	q.mu.Unlock()
 
 	go p.runQueueItems(accts, items, concurrency)
 	log.Printf("panel: 队列启动：%d 项（并发 %d，成长 %v）", len(items), concurrency, growth)
-	return true, len(items), seq, ""
 }
 
 // RunGrowthQueueOnce 调度器 growth 时点回调（sch.SetGrowthHook 挂载）：与
 // 「执行全部待办」按钮完全同管线（成长，串行并发 1）。Sequential 族
 // 每日零点解锁一环，此前只能手动扫描推进；此回调让链条每天自动走一环。
-// 异步执行（startGrowthQueue 启动 goroutine 即返），已在跑/无待办安全跳过。
+// 异步执行（扫描+执行全在后台 goroutine，本函数立即返回，不再阻塞调度循环），
+// 已在跑/无待办安全跳过。
 func (p *Panel) RunGrowthQueueOnce() {
-	started, total, _, _ := p.startGrowthQueue(1, true)
+	started, _, _ := p.startGrowthQueue(1, true)
 	if started {
-		log.Printf("panel: 定时成长任务队列已启动（%d 项）", total)
+		log.Printf("panel: 定时成长任务队列已启动")
 	}
 }
 
@@ -475,10 +517,38 @@ func (p *Panel) tasksQueueStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// schoolVouchers 我的券码：逐 CN 账号查开学季 /vouchers（串行 + 账号间随机
-// 错峰，2026-10-23 事故整改），失败只在对应账号标 error。global 账号无开学季，
-// 不发上游调用。
+// schoolVouchers 我的券码：逐 CN 账号查开学季 /vouchers。2026-10-25 改两段式：
+// GET 无参=触发后台采集（立即返回 started）；带 collect=1 表示取结果。串行 +
+// 账号间随机分钟级错峰（2026-10-23 事故整改），失败只在对应账号标 error。
+// global 账号无开学季，不发上游调用。
 func (p *Panel) schoolVouchers(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("collect") == "" {
+		if !p.bgStart("vouchers", p.collectVouchers) {
+			writeErr(w, http.StatusConflict, "已有后台任务在执行，请稍后再试")
+			return
+		}
+		log.Printf("panel: 券码采集已触发（后台执行）")
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": true})
+		return
+	}
+	bg := p.bgSnapshot()
+	if bg.Kind != "vouchers" || bg.Running || !bg.Done {
+		writeErr(w, http.StatusConflict, "券码采集尚未完成")
+		return
+	}
+	v, ok := voucherData.Load().(map[string]any)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "暂无券码采集结果")
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+// voucherData 最近一次券码采集结果（bgStart 单槽保证只有采集者写）。
+var voucherData atomic.Value
+
+// collectVouchers 逐号查券码并缓存（schoolVouchers 后台段）。
+func (p *Panel) collectVouchers(done func(err string)) {
 	accts := p.cfg.Pool.List()
 	type row struct {
 		UID      string                   `json:"uid"`
@@ -515,5 +585,5 @@ func (p *Panel) schoolVouchers(w http.ResponseWriter, r *http.Request) {
 		}
 		res = append(res, it)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"accounts": res})
+	voucherData.Store(map[string]any{"accounts": res})
 }

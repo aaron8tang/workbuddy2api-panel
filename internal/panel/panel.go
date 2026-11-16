@@ -12,6 +12,7 @@ package panel
 
 import (
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -19,18 +20,22 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/linguo2625469/workbuddy2api-panel/internal/apichan"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/autoclaw"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/codearts"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/officeace"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/doubao"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/httpauth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/livecfg"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/loomy"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/modelgroup"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/officeace"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/qoder"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/qoderwork"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/qodercn"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/qwenwork"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/reqlog"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/scheduler"
@@ -61,16 +66,26 @@ type Config struct {
 	Trae *trae.Gateway
 
 	// COSY 协议族三渠道门面（nil = 渠道未启用，不注册对应 /panel/api/* 端点）。
-	Qoder     *qoder.Gateway
-	QoderWork *qoderwork.Gateway
-	QwenWork  *qwenwork.Gateway
+	Qoder    *qoder.Gateway
+	QoderCN  *qodercn.Gateway
+	QwenWork *qwenwork.Gateway
+
+	// Loomy 讯飞 Loomy 渠道门面（nil = 渠道未启用，不注册 /panel/api/loomy/* 端点）。
+	Loomy *loomy.Gateway
 
 	// 华为云两渠道门面（nil = 渠道未启用，不注册对应 /panel/api/* 端点）。
 	CodeArts  *codearts.Gateway
 	OfficeAce *officeace.Gateway
 
+	// Doubao 豆包工作渠道门面（nil = 渠道未启用，不注册 /panel/api/doubao/* 端点）。
+	Doubao *doubao.Gateway
+
 	// AutoClaw 门面（nil = 渠道未启用，不注册对应 /panel/api/* 端点）。
 	AutoClaw *autoclaw.Gateway
+
+	// APIChan 用户自添加的通用 OpenAI 兼容第三方渠道注册表（nil = 渠道未启用，
+	// 不注册 /panel/api/apichannels* 端点）。编辑走 SaveConfig 落盘 + main 闭包热替换。
+	APIChan *apichan.Registry
 
 	// ConfigPath config.json 路径与加载器（配置页读写用）。
 	// LoadConfig 返回解析后的配置对象（前端展示/校验用，具体类型由 main 注入的闭包决定）；
@@ -90,6 +105,16 @@ type Config struct {
 	// 写入；空或文件不存在 = model_probes 端点返回空集，面板不显示任何实测标注）。
 	// 只读展示：网关不解析、不依赖其内容做任何路由/出站决策。
 	ProbeFile string
+}
+
+// bgTask 面板后台任务状态（单槽串行，见 Panel.bg）。
+type bgTask struct {
+	Kind      string    `json:"kind"`
+	Running   bool      `json:"running"`
+	StartedAt time.Time `json:"started_at"`
+	Done      bool      `json:"done"`
+	Error     string    `json:"error,omitempty"`
+	Finished  time.Time `json:"finished_at,omitempty"`
 }
 
 // Panel 管理面板 handler。挂载方式：外层 mux Handle("/panel/", panel)，
@@ -115,6 +140,14 @@ type Panel struct {
 	// 任务中心执行队列（taskcenter.go）。
 	queueOnce sync.Once
 	q         *queueState
+
+	// bg 面板后台任务单槽：批量扇出类操作（积分/券码/扫描等需要账号间分钟级
+	// 错峰的动作）同步等待会把浏览器 fetch 挂死数分钟——统一转后台 goroutine
+	// 执行，HTTP 立即返回，前端轮询 bg 状态取结果。单槽串行：TryLock 占位，
+	// 忙时返回 409，避免两批账号交叉打上游（风控指纹）。
+	bgMu   sync.Mutex
+	bg     bgTask
+	bgDone chan struct{} // 非 nil = 当前任务完成时关闭（后台任务自用，等待可选）
 }
 
 // tryLockAccount 尝试锁定账号的任务执行；已在执行返回 false。
@@ -140,6 +173,51 @@ func (p *Panel) unlockAccount(uid string) {
 	if mu != nil {
 		mu.Unlock()
 	}
+}
+
+// bgStart 占用面板后台任务槽并启动 fn。槽忙返回 false（调用方写 409）；
+// 否则记录 kind 后 go fn()——fn 内配对调用返回的 done() 在结束时落状态。
+// 面板常驻进程，任务全部短命（分钟级），单槽不设清理回收。
+func (p *Panel) bgStart(kind string, fn func(done func(err string))) bool {
+	p.bgMu.Lock()
+	if p.bg.Running {
+		p.bgMu.Unlock()
+		return false
+	}
+	p.bg = bgTask{Kind: kind, Running: true, StartedAt: time.Now()}
+	ch := make(chan struct{})
+	p.bgDone = ch
+	p.bgMu.Unlock()
+	go func() {
+		var fail string
+		defer func() {
+			if r := recover(); r != nil {
+				fail = fmt.Sprintf("panic: %v", r)
+				log.Printf("panel: 后台任务 %s panic: %v", kind, r)
+			}
+			p.bgMu.Lock()
+			p.bg.Running = false
+			p.bg.Done = true
+			p.bg.Error = fail
+			p.bg.Finished = time.Now()
+			p.bgMu.Unlock()
+			close(ch)
+		}()
+		fn(func(err string) { fail = err })
+	}()
+	return true
+}
+
+// bgSnapshot 后台任务槽状态快照（轮询端点用）。
+func (p *Panel) bgSnapshot() bgTask {
+	p.bgMu.Lock()
+	defer p.bgMu.Unlock()
+	return p.bg
+}
+
+// bgStatus GET /panel/api/bg —— 面板后台批量任务状态（前端轮询）。
+func (p *Panel) bgStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, p.bgSnapshot())
 }
 
 // loginTTL 授权 URL 的最长有效期：超时的 state 直接回收，
@@ -181,6 +259,9 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/api/models", p.withAuth(p.models))
 	p.mux.HandleFunc("GET /panel/api/model_groups", p.withAuth(p.modelGroupsGet))
 	p.mux.HandleFunc("POST /panel/api/model_groups", p.withAuth(p.modelGroupsSave))
+	p.mux.HandleFunc("GET /panel/api/apichannels", p.withAuth(p.apiChannelsGet))
+	p.mux.HandleFunc("POST /panel/api/apichannels", p.withAuth(p.apiChannelsSave))
+	p.mux.HandleFunc("POST /panel/api/apichannels/test", p.withAuth(p.apiChannelsTest))
 	p.mux.HandleFunc("POST /panel/api/login/start", p.withAuth(p.loginStart))
 	p.mux.HandleFunc("GET /panel/api/login/poll", p.withAuth(p.loginPoll))
 	p.mux.HandleFunc("GET /panel/api/login/regions", p.withAuth(p.loginRegions))
@@ -208,15 +289,17 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/keepalive_all", p.withAuth(p.keepaliveAll))
 	p.mux.HandleFunc("POST /panel/api/balance_all", p.withAuth(p.balanceAll))
 	p.mux.HandleFunc("GET /panel/api/packages", p.withAuth(p.packages))
+	p.mux.HandleFunc("GET /panel/api/bg", p.withAuth(p.bgStatus))
 	p.mux.HandleFunc("GET /panel/api/usage", p.withAuth(p.usage))
 	p.mux.HandleFunc("POST /panel/api/usage/save", p.withAuth(p.usageSave))
 	p.mux.HandleFunc("GET /panel/api/model_probes", p.withAuth(p.modelProbes))
 	p.mux.HandleFunc("GET /panel/api/config", p.withAuth(p.getConfig))
 	p.mux.HandleFunc("POST /panel/api/config", p.withAuth(p.saveConfig))
-	p.traeRoutes() // trae 渠道端点（Trae==nil 时为空操作）
-	p.cosyRoutes() // COSY 协议族三渠道端点（各网关 nil 时为空操作）
-	p.hwRoutes()   // 华为云两渠道端点（各网关 nil 时为空操作）
-	p.acRoutes()   // AutoClaw 渠道端点（网关 nil 时为空操作）
+	p.traeRoutes()   // trae 渠道端点（Trae==nil 时为空操作）
+	p.cosyRoutes()   // COSY 协议族三渠道端点（各网关 nil 时为空操作）
+	p.hwRoutes()     // 华为云两渠道端点（各网关 nil 时为空操作）
+	p.doubaoRoutes() // 豆包工作渠道端点（网关 nil 时为空操作）
+	p.acRoutes()     // AutoClaw 渠道端点（网关 nil 时为空操作）
 }
 
 // ServeHTTP 统一入口：先写安全响应头再分发，保证页面、静态资源、API
@@ -382,6 +465,30 @@ func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// 图像生成模型（cn 域）：FetchModels 的对话目录按 nonChatModel 剔除了生成类
+	// 条目（它们走 /v2/images/* 专用端点），面板「模型与档位 → 重新获取」若不单独
+	// 并入，这批模型就不可见、也没法点选进模型组。与 /v1/models 的 modelList
+	// 同源（fetchImageModels 语义在 server 包，此处独立调 Upstream.ImageModels，
+	// 探测有缓存、重复调用不放大上游流量）。
+	if uids := p.cfg.Pool.AvailableUIDsForRealm("cn"); len(uids) > 0 {
+		if acct := p.cfg.Pool.AuthByUID(uids[0]); acct != nil {
+			if imgInfos, err := p.cfg.Upstream.ImageModels(acct); err != nil {
+				// 探测失败不致命：图像模型缺席比整个「重新获取」报错好。
+				log.Printf("WARN: [panel] image models probe failed: %v", err)
+			} else {
+				for _, mi := range imgInfos {
+					entry := panelModelEntry("cn", mi, nil, "", p.cfg.Upstream.HTTP)
+					// 图像模型没有 reasoning/effort 概念，明确置空（避免继承静态
+					// 兜底表按裸名误配出的档位）。
+					delete(entry, "supported_efforts")
+					delete(entry, "default_effort")
+					entry["image_generation"] = true
+					out = append(out, entry)
+				}
+			}
+		}
+	}
+
 	// trae 渠道（阶段 2b 合并）：有账号才透出，与 /v1/models 的 modelList 同口径。
 	// 条目 id 带 "trae:" 前缀（ModelEntries 自带），前端按 id 前缀筛选/点选，
 	// 模型组 chips 可直接点选 trae 模型进组（组白名单按裸名判等，天然兼容）。
@@ -390,16 +497,21 @@ func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// COSY 协议族三渠道：同 trae 口径（有账号才透出，与 /v1/models 的 modelList
-	// 一致）。条目 id 带 qoder:/qoderwork:/qwenwork: 前缀，前端按前缀筛选/点选，
+	// 一致）。条目 id 带 qoder:/qodercn:/qwenwork: 前缀，前端按前缀筛选/点选，
 	// 模型组 chips 可直接点选进组（组白名单按裸名判等，天然兼容）。
 	if p.cfg.Qoder != nil && p.cfg.Qoder.HasAccounts() {
 		out = append(out, p.cfg.Qoder.ModelEntries()...)
 	}
-	if p.cfg.QoderWork != nil && p.cfg.QoderWork.HasAccounts() {
-		out = append(out, p.cfg.QoderWork.ModelEntries()...)
+	if p.cfg.QoderCN != nil && p.cfg.QoderCN.HasAccounts() {
+		out = append(out, p.cfg.QoderCN.ModelEntries()...)
 	}
 	if p.cfg.QwenWork != nil && p.cfg.QwenWork.HasAccounts() {
 		out = append(out, p.cfg.QwenWork.ModelEntries()...)
+	}
+	// Loomy 渠道：同 COSY 三渠道口径（有账号才透出）。条目 id 带 loomy: 前缀，
+	// 模型组 chips 可直接点选进组（组白名单按裸名判等，天然兼容）。
+	if p.cfg.Loomy != nil && p.cfg.Loomy.HasAccounts() {
+		out = append(out, p.cfg.Loomy.ModelEntries()...)
 	}
 
 	// 华为云两渠道：同 trae/COSY 口径（有账号才透出）。条目 id 带
@@ -409,6 +521,10 @@ func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
 	}
 	if p.cfg.OfficeAce != nil && p.cfg.OfficeAce.HasAccounts() {
 		out = append(out, p.cfg.OfficeAce.ModelEntries()...)
+	}
+	// 豆包工作：同口径，条目 id 带 doubao: 前缀。
+	if p.cfg.Doubao != nil && p.cfg.Doubao.HasAccounts() {
+		out = append(out, p.cfg.Doubao.ModelEntries()...)
 	}
 	// AutoClaw：同 trae/COSY/华为云口径（有账号才透出）。条目 id 带 autoclaw: 前缀，
 	// 模型组 chips 可直接点选进组。
@@ -662,9 +778,17 @@ func (p *Panel) accountRemove(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------------------
 
 // checkinAll 手动触发全量签到（异步执行，进度看日志区/账号状态变化）。
+// 2026-10-26 忙时改 409 回显：原先无条件 200，闸门拒绝只落运行日志，前端
+// 「已开始」的 toast 与实际结果脱节；现在把「正在执行什么 + 结束后要不要
+// 重新手动触发」直接回给面板（Scheduler.CheckinBusy 同一话术快照）。
 func (p *Panel) checkinAll(w http.ResponseWriter, r *http.Request) {
 	if p.cfg.Scheduler == nil {
 		writeErr(w, http.StatusNotImplemented, "scheduler not available")
+		return
+	}
+	if busy, note := p.cfg.Scheduler.CheckinBusy(); busy {
+		log.Printf("panel: 手动全量签到跳过：批量任务执行中")
+		writeErr(w, http.StatusConflict, "全部签到未发起（闸门互斥）："+note)
 		return
 	}
 	go p.cfg.Scheduler.RunCheckinNow()
@@ -705,23 +829,30 @@ func (p *Panel) keepaliveAll(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": true})
 }
 
-// balanceAll 手动全量刷新余额：并发查上游、写回池内 credits（含解冻语义），
-// 完成后返回——面板紧接着拉 overview 即是最新值。账号量小（个位数），
-// 同步等待（上限受短 RPC 超时约束）比"触发后盲刷"体验更确定。
+// balanceAll 手动全量刷新余额：串行查上游、写回池内 credits（含解冻语义）。
+// 2026-10-25 改后台执行：账号间分钟级错峰（stagger.Light）后同步等待会把浏览器
+// fetch 挂死数分钟——统一走面板后台任务槽立即返回，结果经运行日志 + 既有 5s
+// 轮询透出（overview/账号列表自动更新）。
 func (p *Panel) balanceAll(w http.ResponseWriter, r *http.Request) {
 	if p.cfg.Scheduler == nil {
 		writeErr(w, http.StatusNotImplemented, "scheduler not available")
 		return
 	}
-	if !p.cfg.Scheduler.RunBalanceRefreshNow() {
-		// 全局批量闸门忙（签到/旅行/保活等批量任务执行中）：拒绝本次刷新，
-		// 避免「手动余额刷新 × 定时批量」同窗口交叉打同一批账号。
-		writeErr(w, http.StatusConflict, "批量任务执行中，请稍后再试")
+	if !p.bgStart("balance", func(func(string)) {
+		if !p.cfg.Scheduler.RunBalanceRefreshNow() {
+			// 全局批量闸门忙（签到/旅行/保活等批量任务执行中）：跳过本次刷新，
+			// 避免「手动余额刷新 × 定时批量」同窗口交叉打同一批账号。
+			log.Printf("panel: 手动全量余额刷新跳过：批量任务执行中")
+			return
+		}
+		p.syncNicknames()
+		log.Printf("panel: 手动全量余额刷新完成")
+	}) {
+		writeErr(w, http.StatusConflict, "已有后台任务在执行，请稍后再试")
 		return
 	}
-	p.syncNicknames()
-	log.Printf("panel: 手动全量余额刷新完成")
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accounts": p.cfg.Pool.List()})
+	log.Printf("panel: 手动全量余额刷新已触发（后台执行）")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": true})
 }
 
 // syncNicknames 手动刷新时的昵称同步（issue #94：上游改名免重登）。
@@ -847,10 +978,38 @@ func (p *Panel) usageSave(w http.ResponseWriter, r *http.Request) {
 
 // packages 返回全部账号的积分包构成，供「积分构成」视图对比。
 //
-// 逐个账号向上游查（串行 + 账号间随机错峰，2026-10-23 事故整改：并发扇出是
-// 机器人指纹），失败只在对应账号上标 error，不影响其它账号——一个号 token 失效
-// 不该让整页空白。
+// 2026-10-25 改两段式：GET 无参=触发后台采集（立即返回 started）；带 refresh=1
+// 表示查询采集结果。逐个账号向上游查（串行 + 账号间随机分钟级错峰，2026-10-23
+// 事故整改：并发扇出是机器人指纹），失败只在对应账号上标 error——一个号 token
+// 失效不该让整页空白。
 func (p *Panel) packages(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("refresh") == "" {
+		if !p.bgStart("packages", p.collectPackages) {
+			writeErr(w, http.StatusConflict, "已有后台任务在执行，请稍后再试")
+			return
+		}
+		log.Printf("panel: 积分构成采集已触发（后台执行）")
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": true})
+		return
+	}
+	bg := p.bgSnapshot()
+	if bg.Kind != "packages" || bg.Running || !bg.Done {
+		writeErr(w, http.StatusConflict, "积分构成尚未采集完成")
+		return
+	}
+	resp, ok := pkgData.Load().(map[string]any)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "暂无采集结果")
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// pkgData 最近一次积分构成采集结果（bgStart 单槽保证只有采集者写）。
+var pkgData atomic.Value
+
+// collectPackages 逐号拉积分包并缓存（packages 后台段）。
+func (p *Panel) collectPackages(done func(err string)) {
 	accts := p.cfg.Pool.List()
 	type row struct {
 		UID      string                   `json:"uid"`
@@ -863,6 +1022,7 @@ func (p *Panel) packages(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]row, len(accts))
 
+	first := true
 	for i, s := range accts {
 		it := row{UID: s.UID, Nickname: s.Nickname, Realm: s.Realm}
 		a := p.cfg.Pool.AuthByUID(s.UID)
@@ -871,10 +1031,11 @@ func (p *Panel) packages(w http.ResponseWriter, r *http.Request) {
 			out[i] = it
 			continue
 		}
-		// 账号间随机错峰（轻查询档）。
-		if i > 0 {
+		// 账号间随机错峰（轻查询档）：只对真正发起上游调用的账号计时。
+		if !first {
 			time.Sleep(stagger.Light())
 		}
+		first = false
 		packs, remain, size, err := p.cfg.Upstream.CreditPackages(a)
 		if err != nil {
 			it.Error = err.Error()
@@ -896,7 +1057,7 @@ func (p *Panel) packages(w http.ResponseWriter, r *http.Request) {
 	if win := p.expiringSoonWindow(); win > 0 {
 		resp["expiring_window_hours"] = int(win.Hours() + 0.5) // 四舍五入到整小时
 	}
-	writeJSON(w, http.StatusOK, resp)
+	pkgData.Store(resp)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

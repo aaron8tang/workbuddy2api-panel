@@ -128,6 +128,36 @@ var autoActions = []autoAction{
 		Desc:     "真实轻量云专家召唤+使用链（chat 链带 has_expert，已验证：两账号点亮）",
 		run:      runExpertLighthouse,
 	},
+	// 指定专家体验任务（2026-10-28 新批次，各 +50 分 +5 能）：判据同 expert_5
+	// 公式（召唤链 + X-Expert-Id 真实对话 + expert_actual_use），但**指定专家**——
+	// expert id 取自任务下发 jump_url 的 expertId 参数（官方下发，必为真实平台专家）。
+	{
+		TaskCode: "expert_use_maidehao",
+		Desc:     "体验「中国电商运营专家」：召唤+真实对话+使用链（指定专家）",
+		run:      runExpertUseMaidehao,
+	},
+	{
+		TaskCode: "expert_use_douyinyin",
+		Desc:     "体验「抖音策略师」：召唤+真实对话+使用链（指定专家）",
+		run:      runExpertUseDouyinyin,
+	},
+	{
+		TaskCode: "expert_use_shangjia_xuanchuan",
+		Desc:     "体验「商家宣传页与海报设计师」：召唤+真实对话+使用链（指定专家）",
+		run:      runExpertUseShangjia,
+	},
+	{
+		TaskCode: "expert_use_bowangwang",
+		Desc:     "体验「直播电商教练」：召唤+真实对话+使用链（指定专家）",
+		run:      runExpertUseBowangwang,
+	},
+	// 活动限定专家体验（2026-10-31 新增，+100 分 +5 能）：专家不在市场推荐列表
+	// 前 50 位，靠 keyword 搜索定位（见 runValorant 注释）。
+	{
+		TaskCode: "WorkBuddy_Valorant",
+		Desc:     "体验「无畏契约拼豆专家」（活动限定）：搜索定位 → 召唤+真实对话+使用链",
+		run:      runValorant,
+	},
 	{
 		TaskCode: "black_cat",
 		Desc:     "夜猫子：23:00–08:00 窗口内 glm-5.2 对话补足（窗口外提示稍后再试）",
@@ -983,6 +1013,96 @@ func runExpertLighthouse(p *Panel, a *auth.Auth) (string, error) {
 	return "已上报轻量云专家召唤+使用链（真实对话 requestId）", nil
 }
 
+// ---------------------------------------------------------------------------
+// 指定专家体验任务（expert_use_*，2026-10-28 批次）
+//
+// 任务判据（cookman 实测口径）：与 expert_5 同公式，但召唤对象**固定**——
+// 任务 jump_url 携带 expertId（官方下发，必为真实平台专家），用它走
+// 召唤链 → X-Expert-Id 真实对话（拿服务端 requestId）→ expert_actual_use。
+// 与 Expert_lighthouse 的差异：这是普通 craft 口径（mode 不强改 LOCAL、
+// chat 链 has_expert 默认 false——expert_5 三账号实测即点亮，先按同公式实现，
+// 若实测不计数再对齐 lighthouse 的 has_expert:true 形态）。
+// ---------------------------------------------------------------------------
+
+// namedExpert 指定专家体验任务的专家信息（id 来自任务 jump_url，名称取任务标题）。
+type namedExpert struct {
+	code     string // 任务码（报错时定位用）
+	expertID string // 平台专家 id（jump_url expertId 参数）
+	name     string // 专家名（事件 name 字段；以市场列表命中为准）
+	// keyword 市场搜索词（可选）：专家不在推荐列表前 N 页时，用 keyword 搜出
+	// 真实条目补全 version/profession（2026-10-31 实测 keyword 是唯一有效字段）。
+	keyword string
+}
+
+// namedExpertUse 指定专家体验任务的公共实现（Expert_lighthouse 同构）。
+func namedExpertUse(p *Panel, a *auth.Auth, ne namedExpert) (string, error) {
+	e := upstream.MarketExpert{
+		ExpertID: ne.expertID, ExpertType: "agent",
+		DisplayNameZH: ne.name, ProfessionZH: ne.name, Version: "1.0.0",
+	}
+	// 市场列表命中真实条目则用其信息（version/profession 以服务端为准；不在列表
+	// 也继续——市场分页未必包含该专家，召唤事件以任务下发的 id/名称为准）。
+	if experts, err := p.cfg.Upstream.MarketExpertList(a, "agent"); err == nil {
+		for _, x := range experts {
+			if x.ExpertID == ne.expertID {
+				e = x
+				break
+			}
+		}
+	}
+	// 推荐列表没命中且有搜索词 → 按 keyword 搜（活动类专家常不在推荐位）。
+	if e.Version == "1.0.0" && ne.keyword != "" {
+		if hits, err := p.cfg.Upstream.MarketExpertSearch(a, ne.keyword); err == nil {
+			for _, x := range hits {
+				if x.ExpertID == ne.expertID {
+					e = x
+					break
+				}
+			}
+		}
+	}
+	if err := p.cfg.Upstream.ReportDesktopEvent(a, upstream.DesktopExpertSummonSequence(e)...); err != nil {
+		return "", fmt.Errorf("召唤链: %w", err)
+	}
+	conv, req, err := p.cfg.Upstream.DesktopChatWithExpert(a, ne.expertID)
+	if err != nil {
+		return "", fmt.Errorf("真实对话: %w", err)
+	}
+	events := append(upstream.DesktopChatSequence(conv, req, "msg-"+req[len(req)-8:], "fast-model", "fast-model"),
+		upstream.DesktopExpertActualUseEvent(e, conv, req))
+	if err := p.cfg.Upstream.ReportDesktopEvent(a, events...); err != nil {
+		return "", fmt.Errorf("使用事件: %w", err)
+	}
+	return "已上报指定专家召唤+使用链（" + ne.name + "，真实对话 requestId）", nil
+}
+
+func runExpertUseMaidehao(p *Panel, a *auth.Auth) (string, error) {
+	return namedExpertUse(p, a, namedExpert{code: "expert_use_maidehao", expertID: "ex_GDl31WahyIH0", name: "中国电商运营专家"})
+}
+
+func runExpertUseDouyinyin(p *Panel, a *auth.Auth) (string, error) {
+	return namedExpertUse(p, a, namedExpert{code: "expert_use_douyinyin", expertID: "ex_FbY5nlWTqDod", name: "抖音策略师"})
+}
+
+func runExpertUseShangjia(p *Panel, a *auth.Auth) (string, error) {
+	return namedExpertUse(p, a, namedExpert{code: "expert_use_shangjia_xuanchuan", expertID: "ex_Weo3x2EZuSDm", name: "商家宣传页与海报设计师"})
+}
+
+func runExpertUseBowangwang(p *Panel, a *auth.Auth) (string, error) {
+	return namedExpertUse(p, a, namedExpert{code: "expert_use_bowangwang", expertID: "ex_WZY136wV5aMt", name: "直播电商教练"})
+}
+
+// runValorant 完成 WorkBuddy_Valorant「体验「无畏契约拼豆专家」」（+100c+5e）。
+// 2026-10-31 实测：该专家**不在市场推荐列表前 50 位**，只能靠 keyword 搜索定位
+// （keyword="无畏契约" 命中 3 条，其中 ex_xQHHD1u5Jkua 即目标任务专家）。
+// 判据与 expert_5 同公式（召唤链 + X-Expert-Id 真实对话 + expert_actual_use）。
+func runValorant(p *Panel, a *auth.Auth) (string, error) {
+	return namedExpertUse(p, a, namedExpert{
+		code: "WorkBuddy_Valorant", expertID: "ex_xQHHD1u5Jkua",
+		name: "无畏契约拼豆专家", keyword: "无畏契约",
+	})
+}
+
 // runAppearance 完成 Hp_Appearance（换主题）。
 // 2026-09-12 紫川/人杰2 实测（desktopverify12）：判据是 appearance_skin_apply
 // 事件 {action:"apply",source:"settings_close",id:<resourceKey>,...}（客户端在
@@ -1114,13 +1234,36 @@ func runExpertBatch(p *Panel, a *auth.Auth, expertType string, count int) (strin
 //
 // 流程：先把所有未接受的任务批量 accept（规范状态机；上游脚本建议"先 accept"），
 // 再逐项执行行为链路。accept 不是进度产生的必要条件，但让后续状态流转规范。
+//
+// 性能关键：全量任务清单（默认 + mp 双口径）**只拉一次**建索引，动作循环查表——
+// 此前每个动作各拉一次清单，28 个动作 = 28+ 次重复上游调用，是「一键完成」
+// 又慢又吵的主因。accept 只改 accept_status，不影响跳过判断（claimed/locked/
+// 进度），快照过期无碍；执行后的达标回读走 taskByCodeWaiting（实时拉取）。
 func (p *Panel) runAutoAll(a *auth.Auth) []map[string]any {
 	var out []map[string]any
 
+	defaultTasks, derr := p.cfg.Upstream.ListTasks(a)
+	mpTasks, merr := p.cfg.Upstream.ListTasksMP(a)
+	if derr != nil && merr != nil {
+		return []map[string]any{{
+			"task_code": "(任务清单)", "status": "error",
+			"message": "任务清单拉取失败（默认与 mp 口径均失败）: " + derr.Error(),
+		}}
+	}
+	byCode := make(map[string]*upstream.Task, len(defaultTasks)+len(mpTasks))
+	for i := range defaultTasks {
+		byCode[defaultTasks[i].TaskCode] = &defaultTasks[i]
+	}
+	for i := range mpTasks { // mp 是超集，缺的补进去；重复码以默认口径优先
+		if _, ok := byCode[mpTasks[i].TaskCode]; !ok {
+			byCode[mpTasks[i].TaskCode] = &mpTasks[i]
+		}
+	}
+
 	// 阶段 0：批量接受尚未接受的任务（失败不阻塞——行为事件才是进度唯一判据）。
-	if tasks, err := p.cfg.Upstream.ListTasks(a); err == nil {
+	if derr == nil {
 		var codes []string
-		for _, t := range tasks {
+		for _, t := range defaultTasks {
 			if !t.Claimed && !t.Locked && t.AcceptStatus != "accepted" && t.AcceptStatus != "completed" {
 				codes = append(codes, t.TaskCode)
 			}
@@ -1142,7 +1285,7 @@ func (p *Panel) runAutoAll(a *auth.Auth) []map[string]any {
 	}
 
 	// 阶段 0b：小程序口径任务单独接受（默认列表不含 mp 码；失败不阻塞）。
-	if mpTasks, err := p.cfg.Upstream.ListTasksMP(a); err == nil {
+	if merr == nil {
 		var mpCodes []string
 		for _, t := range mpTasks {
 			if !t.Claimed && !t.Locked && t.AcceptStatus != "accepted" && t.AcceptStatus != "completed" {
@@ -1165,25 +1308,25 @@ func (p *Panel) runAutoAll(a *auth.Auth) []map[string]any {
 		}
 	}
 
+	ran, skipped, failed := 0, 0, 0
 	for _, act := range autoActions {
 		item := map[string]any{"task_code": act.TaskCode, "desc": act.Desc}
-		before, err := p.taskByCode(a, act.TaskCode)
-		if err != nil {
-			item["status"] = "error"
-			item["message"] = "查询失败: " + err.Error()
-			out = append(out, item)
-			continue
-		}
+		before := byCode[act.TaskCode]
 		if before == nil {
 			item["status"] = "skipped"
 			item["message"] = "该账号无此任务"
 			out = append(out, item)
+			skipped++
 			continue
 		}
-		if before.Claimed || before.Current >= before.Target && before.Target > 0 {
+		// 跳过面（跳过 = 不发任何完成/判据请求，只占一行结果说明原因）：
+		// 已领取 / 进度达标 / 上游标记完成 / 未解锁（locked 的预留链 accept
+		// 不落账，跑了也白跑——真实对话与事件上报全部省掉）。
+		if reason := taskSkipReason(before); reason != "" {
 			item["status"] = "skipped"
-			item["message"] = "已完成（" + taskProgressText(before) + "）"
+			item["message"] = "跳过：" + reason
 			out = append(out, item)
+			skipped++
 			continue
 		}
 		msg, err := act.run(p, a)
@@ -1191,8 +1334,10 @@ func (p *Panel) runAutoAll(a *auth.Auth) []map[string]any {
 			item["status"] = "error"
 			item["message"] = err.Error()
 			out = append(out, item)
+			failed++
 			continue
 		}
+		ran++
 		var after *upstream.Task
 		if isMPTaskCode(act.TaskCode) {
 			after, _ = p.taskByCodeMP(a, act.TaskCode)
@@ -1230,7 +1375,29 @@ func (p *Panel) runAutoAll(a *auth.Auth) []map[string]any {
 		out = append(out, item)
 		time.Sleep(reportGap) // 项间节流
 	}
-	return out
+	// 汇总计数回传：前端 toast 与后端日志都用真实执行数，而不是总项数
+	// （此前只报「共 N 项」，已完成任务被跳过也计入，看起来像全部重跑）。
+	return append(out, map[string]any{
+		"task_code": "(汇总)", "status": "summary",
+		"ran": ran, "skipped": skipped, "failed": failed,
+		"message": fmt.Sprintf("实际执行 %d 项，跳过 %d 项，失败 %d 项", ran, skipped, failed),
+	})
+}
+
+// taskSkipReason 跳过原因（空串 = 不跳过，需要执行）。
+func taskSkipReason(t *upstream.Task) string {
+	switch {
+	case t.Claimed:
+		return fmt.Sprintf("已领取（%s）", taskProgressText(t))
+	case t.Locked:
+		return "未解锁（上游锁定，等解锁后再执行）"
+	case strings.EqualFold(t.Status, "complete"), strings.EqualFold(t.Status, "completed"):
+		return "上游已标记完成"
+	case t.Target > 0 && t.Current >= t.Target:
+		return fmt.Sprintf("进度已达标 %d/%d，可手动领奖", t.Current, t.Target)
+	default:
+		return ""
+	}
 }
 
 // accountTaskAutoAll 一键完成该账号全部可自动任务。
@@ -1248,6 +1415,7 @@ func (p *Panel) accountTaskAutoAll(w http.ResponseWriter, r *http.Request) {
 	// 用 context 兜底超时（多项任务串联 + 每项含真实对话，可能耗时较长）。
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
 	defer cancel()
+	start := time.Now()
 	done := make(chan []map[string]any, 1)
 	go func() {
 		defer p.unlockAccount(uid) // 流水线真正结束（而非 HTTP 超时返回）才放锁
@@ -1255,7 +1423,17 @@ func (p *Panel) accountTaskAutoAll(w http.ResponseWriter, r *http.Request) {
 	}()
 	select {
 	case results := <-done:
-		log.Printf("panel: 一键完成可自动任务 uid=%s 共 %d 项", uid, len(results))
+		// 末尾是 (汇总) 行：日志报真实执行/跳过/失败数与耗时，不再只报总项数。
+		ranN, skipN, failN := -1, -1, -1
+		for _, it := range results {
+			if it["status"] == "summary" {
+				ranN, _ = it["ran"].(int)
+				skipN, _ = it["skipped"].(int)
+				failN, _ = it["failed"].(int)
+			}
+		}
+		log.Printf("panel: 一键完成可自动任务 uid=%s 执行 %d / 跳过 %d / 失败 %d（共 %d 项，耗时 %s）",
+			uid, ranN, skipN, failN, len(results), time.Since(start).Round(time.Second))
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "results": results})
 	case <-ctx.Done():
 		// HTTP 侧超时返回，但后台流水线仍在跑——锁在流水线 goroutine 内释放，

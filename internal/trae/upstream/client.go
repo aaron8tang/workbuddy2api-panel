@@ -175,11 +175,31 @@ func (c *Client) RefreshTokenIfNeeded(a *auth.Auth, skew time.Duration) (bool, e
 }
 
 // refreshLocked 是 RefreshToken 的持锁内部实现；调用方必须已持有 a 写锁。
-// 任何失败路径都不改写 a 字段，保证旧 refreshToken 可重试。
+// 交换失败不改写 a 字段（旧 refreshToken 仍可重试）；「僵尸签发」自愈见下。
 func (c *Client) refreshLocked(a *auth.Auth) error {
 	if strings.TrimSpace(a.RefreshToken) == "" {
 		return fmt.Errorf("no refreshToken")
 	}
+	if err := c.exchangeLocked(a); err != nil {
+		return err
+	}
+	// 上游怪癖（jinkun 实案 2026-10-26）：会话 14 天窗口死亡**之后**才来刷新时，
+	// 第一次 ExchangeToken 会「成功」签出一个僵尸 token——exp 仍是旧会话死线
+	//（签发即过期），但 refreshToken 已被轮换；紧接着用轮换后的 refreshToken
+	// 再交换一次才重开新的 14 天窗口。检测到签发即过期就自动补一次交换；补交换
+	// 失败则保留第一次的结果落盘（旧 refreshToken 已被上游消费，轮换后的才是
+	// 唯一有效凭证），下次刷新路径会再走到这里继续自愈。
+	if a.ExpiresAt > 0 && a.ExpiresAt <= time.Now().Unix() {
+		log.Printf("[trae] refresh %s: 上游签发的 token 已过期（会话窗口死亡后的僵尸签发），用轮换后的 refreshToken 立即重交换", a.UID)
+		if err := c.exchangeLocked(a); err != nil {
+			return fmt.Errorf("zombie re-exchange: %w", err)
+		}
+	}
+	return nil
+}
+
+// exchangeLocked 执行一次 ExchangeToken 并把结果写进 a（调用方必须已持有 a 写锁）。
+func (c *Client) exchangeLocked(a *auth.Auth) error {
 	host := a.ApiHost
 	if host == "" {
 		host = c.oauthBase()

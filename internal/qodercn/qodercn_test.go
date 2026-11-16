@@ -1,4 +1,4 @@
-package qoderwork
+﻿package qodercn
 
 import (
 	"encoding/json"
@@ -113,7 +113,7 @@ func TestLoadDirSkipsBrokenFiles(t *testing.T) {
 	if err := (&Cred{UID: "ok1", DT: "dt", DRT: "drt"}).Save(dir); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "qoderwork-bad.json"), []byte("{not json"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "QoderCN-bad.json"), []byte("{not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	creds, err := LoadDir(dir)

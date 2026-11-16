@@ -23,6 +23,7 @@ func (p *Panel) hwRoutes() {
 		p.mux.HandleFunc("POST "+prefix+"/models/refresh", p.withAuth(g.ModelsRefreshHandler))
 		// 每日福利动作（福利池档案注册/领取，幂等）。
 		p.mux.HandleFunc("POST "+prefix+"/checkin", p.withAuth(g.CheckinHandler))
+		p.mux.HandleFunc("POST "+prefix+"/accounts/{uid}/checkin", p.withAuth(g.CheckinOneHandler))
 	}
 	if g := p.cfg.OfficeAce; g != nil {
 		prefix := "/panel/api/officeace"

@@ -1,7 +1,7 @@
-// body.go 构造 agent_chat_generation 请求体（纯透传模式）。
-// 移植自 qoderwork2api internal/upstream/body.go：客户端消息全量转发
+﻿// body.go 构造 agent_chat_generation 请求体（纯透传模式）。
+// 移植自 QoderCN2api internal/upstream/body.go：客户端消息全量转发
 //（含 system/assistant/tool 多轮），tools 仅在客户端显式传入时注入。
-package qoderwork
+package qodercn
 
 import (
 	"encoding/json"

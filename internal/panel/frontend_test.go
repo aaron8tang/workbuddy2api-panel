@@ -735,6 +735,8 @@ const cfgForm = { elements: {
   listen: mk(''),
   api_key: mk('secret'),
   user_agent: mk(''),
+  qoder_user_agent: mk(''),
+  codearts_user_agent: mk('QA/1'),
   prompt_file: mk(''),
   checkin_hours: mk(''),
 }};
@@ -749,6 +751,8 @@ const out = ctx.collectConfig();
 const has = (o, k) => Object.prototype.hasOwnProperty.call(o || {}, k);
 process.stdout.write(JSON.stringify([
   has(out.upstream, 'user_agent'), (out.upstream || {}).user_agent,
+  has(out.qoder, 'user_agent'), (out.qoder || {}).user_agent,
+  has(out.codearts, 'user_agent'), (out.codearts || {}).user_agent,
   has(out.prompt, 'file'), (out.prompt || {}).file,
   has(out, 'listen'),
   has(out.schedule, 'checkin_hours'),
@@ -766,8 +770,10 @@ process.stdout.write(JSON.stringify([
 	if err != nil {
 		t.Fatalf("collectConfig node test failed: %v\n%s", err, out)
 	}
-	// [user_agent 已发, 其值, prompt.file 已发, 其值, listen 未发, checkin_hours 未发, api_key]
-	const want = `[true,"",true,"",false,false,"secret"]`
+	// [user_agent 已发, 其值, qoder_user_agent 已发(空串照发), 其值,
+	//  codearts_user_agent 已发, 其值, prompt.file 已发, 其值,
+	//  listen 未发, checkin_hours 未发, api_key]
+	const want = `[true,"",true,"",true,"QA/1",true,"",false,false,"secret"]`
 	if strings.TrimSpace(string(out)) != want {
 		t.Fatalf("collectConfig=%s want %s", strings.TrimSpace(string(out)), want)
 	}

@@ -198,6 +198,39 @@ func TestRunRefreshSkipsFreshToken(t *testing.T) {
 	}
 }
 
+// TestRunCreditsProactivelyRefreshesExpiringToken 覆盖积分环的主动续期
+// （2026-10-26 jinkun 实案收口）：token 落在 RefreshSkew 窗口内的账号，走积分
+// 刷新（手动/定时/签到后共用 refreshCredits）时直接预续期，不再等 3 点唯一
+// 预刷新 slot；窗口外的账号不受影响。
+func TestRunCreditsProactivelyRefreshesExpiringToken(t *testing.T) {
+	f := &fakeUpstream{resourceRemain: 500}
+
+	p := pool.New("")
+	// u1：30 分钟后过期，落在 newTestScheduler 的 RefreshSkew（1h）窗口内 → 预续期。
+	a1 := &auth.Auth{UID: "u1", AccessToken: "old", RefreshToken: "rt", ExpiresAt: time.Now().Add(30 * time.Minute).Unix(), ApiHost: fakeHost}
+	p.Add(a1)
+	// u2：远未过期 → 不触发。
+	a2 := &auth.Auth{UID: "u2", AccessToken: "fresh", RefreshToken: "rt", ExpiresAt: 9999999999, ApiHost: fakeHost}
+	p.Add(a2)
+
+	s := newTestScheduler(f, p)
+	s.RunCreditsNow()
+	if f.refreshCalls.Load() != 1 {
+		t.Errorf("只有窗口内账号应预续期一次，calls=%d", f.refreshCalls.Load())
+	}
+	if a1.AccessToken != "newat" {
+		t.Errorf("u1 token 未续期: %s", a1.AccessToken)
+	}
+	if a2.AccessToken != "fresh" {
+		t.Errorf("u2 token 不应被动: %s", a2.AccessToken)
+	}
+	// 预续期后 EntPacks 照常拉明细并驱动解冻/校准。
+	st, _ := p.Status("u1")
+	if st.Credits != 500 {
+		t.Errorf("u1 credits=%d want 500", st.Credits)
+	}
+}
+
 func TestRunRefreshSessionDeadDisables(t *testing.T) {
 	f := &fakeUpstream{
 		onRefresh: func(call int32, w http.ResponseWriter) bool {

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/linguo2625469/workbuddy2api-panel/internal/apichan"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/modelgroup"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/prompt"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/trae/upstream"
@@ -118,7 +119,7 @@ type Config struct {
 			// Enabled 渠道签到总开关；**指针**——nil（老 config 没这个键）按 true
 			// 处理（新功能默认开）；显式 false = 只签主账号池。
 			Enabled *bool `json:"enabled"`
-			// Exclude 不参与自动签到的渠道名单（trae/qoderwork/codearts/officeace/
+			// Exclude 不参与自动签到的渠道名单（trae/QoderCN/codearts/officeace/
 			// autoclaw）。缺省空 = 全部参与；填了名字的跳过。用「排除名单」而非
 			// 逐个 bool：新增渠道时无需改配置结构就自动纳入（缺省即参与）。
 			Exclude []string `json:"exclude"`
@@ -255,6 +256,13 @@ type Config struct {
 		Groups []modelgroup.Group `json:"groups"`
 	} `json:"model_groups"`
 
+	// APIChannels 用户自添加的通用 OpenAI 兼容第三方渠道（面板「API 渠道」在线
+	// 编辑，热生效）。每条 {name, base_url, api_key, model}；model 即出站模型名，
+	// 请求用 "api:<model>" 前缀调用，多渠道同 model 构成轮换候选池。空清单合法。
+	APIChannels struct {
+		Channels []apichan.Channel `json:"channels"`
+	} `json:"api_channels"`
+
 	// Trae TRAE SOLO 渠道段（阶段 2b 彻底合并）：独立账号池/上游/调度器，
 	// 由主路由按 "trae:" 模型前缀分发。缺省无账号 → 完全不参与服务（零回归）。
 	Trae struct {
@@ -302,12 +310,37 @@ type Config struct {
 		UserAgent string `json:"user_agent"`
 	} `json:"trae"`
 
-	// Qoder / QoderWork / QwenWork COSY 协议族三渠道段：独立账号池/凭证目录，
-	// 由主路由按 "qoder:"/"qoderwork:"/"qwenwork:" 模型前缀分发。
+	// Qoder / QoderCN / QwenWork COSY 协议族三渠道段：独立账号池/凭证目录，
+	// 由主路由按 "qoder:"/"qodercn:"/"qwenwork:" 模型前缀分发。
 	// 缺省无账号 → 完全不参与服务（零回归）。字段语义同 Trae 段的对应子集。
-	Qoder     CosyChannel `json:"qoder"`
-	QoderWork CosyChannel `json:"qoderwork"`
-	QwenWork  CosyChannel `json:"qwenwork"`
+	Qoder    CosyChannel `json:"qoder"`
+	QoderCN  CosyChannel `json:"qoderwork"`
+	QwenWork CosyChannel `json:"qwenwork"`
+
+	// Loomy 讯飞 Loomy 桌面端渠道段：OpenAI 兼容对话（session token 双头）+
+	// 积分控制面。凭证 loomy-<uid>.json（auth-session.json 形态，session 约 14 天
+	// 有效）。模型以 "loomy:" 前缀暴露。
+	Loomy struct {
+		Enabled bool `json:"enabled"`
+		// AuthDir 凭证目录（loomy-*.json）；空 = 跟随顶层 auth_dir。
+		AuthDir string `json:"auth_dir"`
+		// StateFile 账号池状态文件；默认 ./data/loomy_state.json。
+		StateFile string `json:"state_file"`
+		// MaxRotate 单请求最多换号次数；0 = 3。
+		MaxRotate int `json:"max_rotate"`
+		// HardCooldown 积分耗尽硬冷却；空 = "12h"。
+		HardCooldown string `json:"hard_cooldown"`
+		// SoftCooldown 429 软冷却；空 = "2m"。
+		SoftCooldown string `json:"soft_cooldown"`
+		// ErrThreshold 连续错误熔断阈值；0 = 3。
+		ErrThreshold int `json:"err_threshold"`
+		// ErrCooldown 错误熔断冷却；空 = "5m"。
+		ErrCooldown string `json:"err_cooldown"`
+		// DefaultModel model 缺省/"auto" 时的默认模型；空 = "spark-x2.6"。
+		DefaultModel string `json:"default_model"`
+		// UserAgent 出站 UA 覆盖；空 = 不设 UA 头。
+		UserAgent string `json:"user_agent"`
+	} `json:"loomy"`
 
 	// CodeArts 华为云 CodeArts 渠道段：STS OAuth PKCE+DPoP 登录、SDK-HMAC-SHA256
 	// 签名出站、3 路并发会话心跳。模型以 "codearts:" 前缀暴露。
@@ -329,6 +362,13 @@ type Config struct {
 		ErrThreshold int `json:"err_threshold"`
 		// ErrCooldown 错误熔断冷却；空 = "5m"。
 		ErrCooldown string `json:"err_cooldown"`
+		// StateFile 账号运行态文件（冷却/禁用/「今日已签」），如 "codearts_state.json"。
+		// 空 = 纯内存模式（重启丢运行态；缺省保持旧行为，不影响老配置）。
+		// 相对路径相对进程工作目录；惯例上放 data 目录与 state.json 同风格。
+		StateFile string `json:"state_file"`
+		// UserAgent 出站 UA 覆盖；空 = 不设 UA 头（Go http 默认）。
+		// 对话链与控制面/心跳/统计/活动头组统一注入（全部参与 SDK 签名）。
+		UserAgent string `json:"user_agent"`
 	} `json:"codearts"`
 
 	// OfficeAce 华为云果办渠道段：上游 OpenAI 兼容网关（Basic auth 不过期），
@@ -346,7 +386,29 @@ type Config struct {
 		ErrThreshold int `json:"err_threshold"`
 		// ErrCooldown 错误熔断冷却；空 = "5m"。
 		ErrCooldown string `json:"err_cooldown"`
+		// UserAgent 出站 UA 覆盖；空 = 不设 UA 头（Go http 默认）。
+		// 对话链与控制面（V11 签名头组）统一注入。
+		UserAgent string `json:"user_agent"`
 	} `json:"officeace"`
+
+	// Doubao 豆包工作渠道段：www.doubao.com samantha API（sessionid cookie 长期
+	// 凭证 + SSE 对话）。模型以 "doubao:" 前缀暴露。
+	Doubao struct {
+		// Enabled 渠道总开关，缺省 true。无账号时天然不服务，显式 false 是逃生门。
+		Enabled bool `json:"enabled"`
+		// AuthDir 凭证目录（doubao-*.json）；空 = 跟随顶层 auth_dir。
+		AuthDir string `json:"auth_dir"`
+		// StateFile 运行态文件（冷却/禁用）；空 = 纯内存模式。
+		StateFile string `json:"state_file"`
+		// MaxRotate 单请求最多换号次数；0 = 3。
+		MaxRotate int `json:"max_rotate"`
+		// ErrThreshold 连续错误熔断阈值；0 = 3。
+		ErrThreshold int `json:"err_threshold"`
+		// ErrCooldown 错误熔断冷却；空 = "5m"。
+		ErrCooldown string `json:"err_cooldown"`
+		// UserAgent 出站 UA 覆盖；空 = 伪造 Chrome 131 浏览器 UA（豆包 Web 端指纹）。
+		UserAgent string `json:"user_agent"`
+	} `json:"doubao"`
 
 	// AutoClaw 智谱 autoglm 渠道段：X-Auth-Sign MD5 指纹 + X-Authorization 对话链 +
 	// refresh token 一次性轮换 + 双模型标识路由（X-Request-Model / body.model）。
@@ -363,6 +425,9 @@ type Config struct {
 		ErrThreshold int `json:"err_threshold"`
 		// ErrCooldown 错误熔断冷却；空 = "5m"。
 		ErrCooldown string `json:"err_cooldown"`
+		// UserAgent 出站 UA 覆盖；空 = 不设 UA 头（Go http 默认）。
+		// 对话链与 userapi 链统一注入。
+		UserAgent string `json:"user_agent"`
 	} `json:"autoclaw"`
 
 	// 解析后
@@ -396,6 +461,7 @@ type Config struct {
 		OfficeAceErr  time.Duration `json:"-"`
 		AutoClawSoft  time.Duration `json:"-"`
 		AutoClawErr   time.Duration `json:"-"`
+		DoubaoErr     time.Duration `json:"-"`
 	} `json:"-"`
 }
 
@@ -403,7 +469,7 @@ type Config struct {
 type CosyChannel struct {
 	// Enabled 渠道总开关，缺省 true。无账号时渠道天然不服务，显式 false 是逃生门。
 	Enabled bool `json:"enabled"`
-	// AuthDir 凭证目录（qoder-*.json / qoderwork-*.json / qwenwork-*.json）；
+	// AuthDir 凭证目录（qoder-*.json / qodercn-*.json（旧 qoderwork-*.json 兼容） / qwenwork-*.json）；
 	// 空 = 跟随顶层 auth_dir（各渠道只 glob 各自前缀文件，与 workbuddy 凭证共存）。
 	AuthDir string `json:"auth_dir"`
 	// StateFile 账号池状态文件（积分/冷却缓存）；默认 ./data/<渠道名>_state.json。
@@ -420,6 +486,24 @@ type CosyChannel struct {
 	ErrCooldown string `json:"err_cooldown"`
 	// DefaultModel model 缺省/"auto" 时的默认模型（各渠道口径不同）。
 	DefaultModel string `json:"default_model"`
+	// UserAgent 对话/控制面出站 UA 覆盖；空 = 渠道内置默认（qoder "node" /
+	// QoderCN "Go-http-client/2.0" / qwenwork "undici"）。非空整体替换。
+	UserAgent string `json:"user_agent"`
+	// UmidPath Qoder 国际版签到风控身份来源；空 = 自动探测 runtime-info.exe。
+	// 支持三种值：
+	//   1) runtime-info.exe 路径（仅原生 Windows 可执行）；
+	//   2) 宿主机用 cmd/umidgen 生成的 identity .json（单账号）；
+	//   3) 目录（每个账号一份 <uid>.json，容器只读复用，多账号推荐）。
+	// 也可用环境变量 QODER_UMID_PATH。仅 qoder 渠道使用（qodercn/qwenwork 不需要）。
+	UmidPath string `json:"umid_path"`
+	// UmidEnv runtime-info 的 env 参数：3=桌面客户端（默认），4=CLI。仅 qoder。
+	UmidEnv int `json:"umid_env"`
+	// UmidAgentURL 宿主机 UMID 代理地址（cmd/umidagent），如
+	// http://host.docker.internal:18082。容器无法执行 runtime-info.exe 时，
+	// 服务在身份缺失/临期时向它按需签发并回写文件。
+	UmidAgentURL string `json:"umid_agent_url"`
+	// UmidAgentToken 代理鉴权 token（与 umidagent -token 一致）。
+	UmidAgentToken string `json:"umid_agent_token"`
 }
 
 // CosyDurations 渠道解析后的冷却时长。
@@ -509,14 +593,19 @@ func Default() *Config {
 	// COSY 三渠道缺省：开关默认开（无账号即天然不服务）；默认模型按各渠道口径。
 	c.Qoder.Enabled = true
 	c.Qoder.DefaultModel = "Qwen3.7-Max"
-	c.QoderWork.Enabled = true
-	c.QoderWork.DefaultModel = "auto"
+	c.QoderCN.Enabled = true
+	c.QoderCN.DefaultModel = "auto"
 	c.QwenWork.Enabled = true
 	c.QwenWork.DefaultModel = "flash"
+	// Loomy 缺省：开关默认开（无账号即天然不服务）。
+	c.Loomy.Enabled = true
+	c.Loomy.DefaultModel = "spark-x2.6"
 	// 华为云两渠道缺省：开关默认开（无账号即天然不服务）。
 	c.CodeArts.Enabled = true
 	c.CodeArts.CallbackPort = "18081"
 	c.OfficeAce.Enabled = true
+	// 豆包工作渠道缺省：开关默认开（无账号即天然不服务）。
+	c.Doubao.Enabled = true
 	// AutoClaw 缺省：开关默认开（无账号即天然不服务）。
 	c.AutoClaw.Enabled = true
 	return c
@@ -818,6 +907,10 @@ func (c *Config) normalize() error {
 	if err := modelgroup.Validate(c.ModelGroups.Groups); err != nil {
 		return err
 	}
+	// API 渠道：URL/名称/模型校验（trim 就地规范化）。空清单合法。
+	if err := apichan.Validate(c.APIChannels.Channels); err != nil {
+		return err
+	}
 	if err := c.normalizePrompt(); err != nil {
 		return err
 	}
@@ -919,17 +1012,24 @@ func (c *Config) normalizeHW() error {
 		}
 		c.HWDurs.AutoClawErr = dur
 	}
+	if v := strings.TrimSpace(c.Doubao.ErrCooldown); v != "" {
+		dur, err := time.ParseDuration(v)
+		if err != nil || dur <= 0 {
+			return fmt.Errorf("doubao.err_cooldown: %q 不是合法正时长", v)
+		}
+		c.HWDurs.DoubaoErr = dur
+	}
 	return nil
 }
 
 // normalizeCosy COSY 三渠道段归一化：时长解析 fail fast，0 值回落网关默认
-//（网关 New 对 MaxRotate/阈值/冷却有自己的缺省，这里只把非法字符串拦在启动前）。
+// （网关 New 对 MaxRotate/阈值/冷却有自己的缺省，这里只把非法字符串拦在启动前）。
 func (c *Config) normalizeCosy() error {
 	c.CosyDurs = map[string]CosyDurations{}
 	for name, ch := range map[string]*CosyChannel{
-		"qoder":     &c.Qoder,
-		"qoderwork": &c.QoderWork,
-		"qwenwork":  &c.QwenWork,
+		"qoder":    &c.Qoder,
+		"qodercn":  &c.QoderCN,
+		"qwenwork": &c.QwenWork,
 	} {
 		d := CosyDurations{Hard: 12 * time.Hour, Soft: 2 * time.Minute, Err: 5 * time.Minute}
 		if v := strings.TrimSpace(ch.HardCooldown); v != "" {
@@ -955,6 +1055,30 @@ func (c *Config) normalizeCosy() error {
 		}
 		c.CosyDurs[name] = d
 	}
+	// Loomy 冷却时长（独立段，口径同 COSY）。
+	d := CosyDurations{Hard: 12 * time.Hour, Soft: 2 * time.Minute, Err: 5 * time.Minute}
+	if v := strings.TrimSpace(c.Loomy.HardCooldown); v != "" {
+		dur, err := time.ParseDuration(v)
+		if err != nil || dur <= 0 {
+			return fmt.Errorf("loomy.hard_cooldown: %q 不是合法正时长", c.Loomy.HardCooldown)
+		}
+		d.Hard = dur
+	}
+	if v := strings.TrimSpace(c.Loomy.SoftCooldown); v != "" {
+		dur, err := time.ParseDuration(v)
+		if err != nil || dur <= 0 {
+			return fmt.Errorf("loomy.soft_cooldown: %q 不是合法正时长", c.Loomy.SoftCooldown)
+		}
+		d.Soft = dur
+	}
+	if v := strings.TrimSpace(c.Loomy.ErrCooldown); v != "" {
+		dur, err := time.ParseDuration(v)
+		if err != nil || dur <= 0 {
+			return fmt.Errorf("loomy.err_cooldown: %q 不是合法正时长", c.Loomy.ErrCooldown)
+		}
+		d.Err = dur
+	}
+	c.CosyDurs["loomy"] = d
 	return nil
 }
 

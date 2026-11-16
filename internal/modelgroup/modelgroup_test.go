@@ -44,8 +44,11 @@ func TestBareOf(t *testing.T) {
 	cases := map[string]string{
 		"cn:glm-5.2":    "glm-5.2",
 		"global:gpt-x":  "gpt-x",
+		"trae:glm-5.2":  "glm-5.2",
+		"api:free-x":    "free-x",      // api 渠道条目同协议剥前缀
+		"api:a:b":       "a:b",         // 取第一个冒号，其余保留
 		"glm-5.2":       "glm-5.2",
-		"other:model:x": "other:model:x", // 非 cn/global 前缀视为裸名
+		"other:model:x": "other:model:x", // 非 cn/global/trae/api 前缀视为裸名
 		"":              "",
 	}
 	for in, want := range cases {
@@ -55,9 +58,30 @@ func TestBareOf(t *testing.T) {
 	}
 }
 
+// TestCanonicalOf 客户端点名模型归一化为组内条目原文：原样精确匹配优先，
+// 否则取清单序第一个裸名命中条目；非成员返回 ""。
+func TestCanonicalOf(t *testing.T) {
+	g := Group{Name: "dev", Models: []string{"cn:glm-5.2", "api:free-x", "api:free-x|max"}}
+	cases := []struct {
+		requested, bare, want string
+	}{
+		{"cn:glm-5.2", "glm-5.2", "cn:glm-5.2"},  // 原样精确匹配（含前缀写法）
+		{"glm-5.2", "glm-5.2", "cn:glm-5.2"},     // 裸名 → 清单序第一个命中条目
+		{"api:free-x", "free-x", "api:free-x"},   // 原样精确匹配优先于裸名循环
+		{"free-x", "free-x", "api:free-x"},       // 裸名命中 api 条目 → 归一化为带前缀形态
+		{"free-x|max", "free-x", "api:free-x"},   // 剥档位后归一化（档位注入另行处理）
+		{"kimi", "kimi", ""},                     // 非成员
+	}
+	for _, c := range cases {
+		if got := g.CanonicalOf(c.bare, c.requested); got != c.want {
+			t.Errorf("CanonicalOf(bare=%q, requested=%q) = %q, want %q", c.bare, c.requested, got, c.want)
+		}
+	}
+}
+
 func TestAllows(t *testing.T) {
-	g := Group{Name: "dev", Models: []string{"cn:glm-5.2", "global:gpt-x"}}
-	if !g.Allows("glm-5.2") || !g.Allows("gpt-x") {
+	g := Group{Name: "dev", Models: []string{"cn:glm-5.2", "global:gpt-x", "api:free-x"}}
+	if !g.Allows("glm-5.2") || !g.Allows("gpt-x") || !g.Allows("free-x") {
 		t.Error("prefixed whitelist members should allow bare names")
 	}
 	if g.Allows("kimi") {

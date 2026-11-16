@@ -31,11 +31,24 @@ const (
 )
 
 // Upstream 上游客户端。
-type Upstream struct{ HTTP *http.Client }
+type Upstream struct {
+	HTTP *http.Client
+	// UserAgent 出站 UA 覆盖（config officeace.user_agent）；空 = 不设 UA 头
+	//（Go http 默认）。对话链与控制面统一注入（控制面 UA 参与 V11 签名）。
+	UserAgent string
+}
 
 // NewUpstream 生产默认。
 func NewUpstream() *Upstream {
 	return &Upstream{HTTP: &http.Client{Timeout: 180 * time.Second}}
+}
+
+// setUA 请求未显式带 User-Agent 且配置非空时注入。
+func (u *Upstream) setUA(req *http.Request) {
+	if u == nil || u.UserAgent == "" || req.Header.Get("User-Agent") != "" {
+		return
+	}
+	req.Header.Set("User-Agent", u.UserAgent)
 }
 
 // basicAuth Basic base64(key:secret)。
@@ -83,6 +96,7 @@ func (u *Upstream) ChatForward(cred *Credential, payload []byte) (io.ReadCloser,
 	req.Header.Set("Chat-Id", randomHex(16))
 	req.Header.Set("Session-Id", randomHex(16))
 	req.Header.Set("lang", "en")
+	u.setUA(req)
 	resp, err := u.HTTP.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("OfficeAce 对话传输失败: %w", err)
@@ -152,6 +166,19 @@ func (u *Upstream) controlCall(cred *Credential, method, path string, body []byt
 	headers := append([][2]string{}, extraHeaders...)
 	if len(body) > 0 {
 		headers = append(headers, [][2]string{{"Content-Type", "application/json"}}...)
+	}
+	// UA 进签名头组（V11 覆盖全部显式头；请求与签名不一致会导致校验失败）。
+	if u.UserAgent != "" {
+		hasUA := false
+		for _, kv := range headers {
+			if strings.EqualFold(kv[0], "User-Agent") {
+				hasUA = true
+				break
+			}
+		}
+		if !hasUA {
+			headers = append(headers, [][2]string{{"User-Agent", u.UserAgent}}...)
+		}
 	}
 	signed, err := hwauth.SignV11(method, rawURL, headers, body, cred.Signing(), Region)
 	if err != nil {

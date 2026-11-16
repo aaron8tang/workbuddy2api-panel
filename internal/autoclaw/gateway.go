@@ -26,6 +26,9 @@ type Config struct {
 	SoftCooldown time.Duration
 	ErrThreshold int
 	ErrCooldown  time.Duration
+	// UserAgent 出站 UA 覆盖（config autoclaw.user_agent）；空 = 不设 UA 头
+	//（Go http 默认）。对话链与 userapi 链统一注入。
+	UserAgent string
 }
 
 // Gateway 门面。
@@ -74,8 +77,10 @@ func New(cfg Config) *Gateway {
 	if cfg.Region == "" {
 		cfg.Region = RegionCN
 	}
+	up := NewUpstream()
+	up.UserAgent = cfg.UserAgent
 	g := &Gateway{
-		region: cfg.Region, cfg: cfg, upstream: NewUpstream(), authDir: cfg.AuthDir,
+		region: cfg.Region, cfg: cfg, upstream: up, authDir: cfg.AuthDir,
 		errCnt: map[string]int{}, stopCh: make(chan struct{}),
 		cooled: newCooldownState(),
 	}
@@ -735,10 +740,12 @@ func (g *Gateway) BalanceHandler(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "uid": uid, "balance": out})
 }
 
-// CheckinAll 全部账号签到 + 活跃触发。纯函数形态——面板端点与 scheduler 自动
-// 签到共用同一份逻辑。返回 (结果, 是否至少有一个成功)。
+// CheckinAll 全部账号签到 + 活跃触发。面板端点与 scheduler 自动签到共用同一份
+// 逻辑。返回 (结果, 是否至少有一个成功)。
 // checkinMu 互斥：手动×定时同时触发时忙方直接返回空（nil,false）——
 // 同渠道两批交叉同窗口打同一账号是风控指纹，宁可丢一轮签到。
+// 每账号完成**立即落一行日志**（时间戳 = 真实上游调用时刻）：此前整批攒到最后
+// 输出，各行带同一秒时间戳，被误读成「同秒并发签到」（2026-11-14 整改）。
 func (g *Gateway) CheckinAll() ([]AccountCheckinResult, bool) {
 	if !g.checkinMu.TryLock() {
 		log.Printf("[autoclaw] checkin: 批量签到执行中，本次触发跳过（闸门互斥）")
@@ -758,6 +765,7 @@ func (g *Gateway) CheckinAll() ([]AccountCheckinResult, bool) {
 		fresh, err := g.EnsureFresh(cred, false)
 		if err != nil {
 			res.Msg = err.Error()
+			log.Printf("[autoclaw] checkin %s", checkinResultLine(res))
 			out = append(out, res)
 			continue
 		}
@@ -766,6 +774,7 @@ func (g *Gateway) CheckinAll() ([]AccountCheckinResult, bool) {
 		cr, err := g.Checkin(fresh)
 		if err != nil {
 			res.Msg = err.Error()
+			log.Printf("[autoclaw] checkin %s", checkinResultLine(res))
 			out = append(out, res)
 			continue
 		}
@@ -776,15 +785,68 @@ func (g *Gateway) CheckinAll() ([]AccountCheckinResult, bool) {
 		if cr.OK {
 			anyOK = true
 		}
+		log.Printf("[autoclaw] checkin %s", checkinResultLine(res))
 		out = append(out, res)
 	}
 	return out, anyOK
 }
 
-// CheckinHandler POST /panel/api/autoclaw/checkin —— 全部账号签到 + 活跃触发。
-func (g *Gateway) CheckinHandler(w http.ResponseWriter, r *http.Request) {
+// checkinResultLine 单账号签到结果 → 日志行（uid: 状态（msg））。批量与手动路径
+// 共用同一份状态文案。
+func checkinResultLine(r AccountCheckinResult) string {
+	status := "失败"
+	switch {
+	case r.OK:
+		status = "成功"
+	case r.Already:
+		status = "已签过"
+	}
+	line := r.UID + ": " + status
+	if r.Msg != "" {
+		line += "（" + r.Msg + "）"
+	}
+	return line
+}
+
+// CheckinLogLines 全部账号签到 + 活动触发并返回单行摘要。逐账号明细已由
+// CheckinAll 实时落日志（时间戳 = 真实调用时刻），本函数只给 scheduler 钩子一个
+// 完成信号，不再逐行重复输出。nil = 渠道忙（已自行落日志）或无账号。
+func (g *Gateway) CheckinLogLines() []string {
 	results, _ := g.CheckinAll()
-	writeJSON(w, http.StatusOK, map[string]any{"results": results})
+	if len(results) == 0 {
+		return nil
+	}
+	var okN, alreadyN, failN int
+	for _, r := range results {
+		switch {
+		case r.OK:
+			okN++
+		case r.Already:
+			alreadyN++
+		default:
+			failN++
+		}
+	}
+	return []string{fmt.Sprintf("完成 %d 账号：成功 %d / 已签过 %d / 失败 %d",
+		len(results), okN, alreadyN, failN)}
+}
+
+// CheckinHandler POST /panel/api/autoclaw/checkin —— 全部账号签到 + 活跃触发。
+// 2026-10-25 后台化：账号间分钟级错峰（stagger.Heavy）后同步等待会把浏览器
+// fetch 挂死数分钟——后台执行、立即返回，结果由 CheckinAll 逐账号实时落运行日志
+//（前端轮询日志区）。
+func (g *Gateway) CheckinHandler(w http.ResponseWriter, r *http.Request) {
+	go func() {
+		lines := g.CheckinLogLines()
+		if len(lines) == 0 {
+			log.Printf("[autoclaw] checkin: 无账号或渠道忙")
+			return
+		}
+		for _, line := range lines {
+			log.Printf("[autoclaw] checkin 摘要 %s", line)
+		}
+	}()
+	writeJSON(w, http.StatusOK, map[string]any{"started": true})
 }
 
 // ModelsRefreshHandler POST /panel/api/autoclaw/models/refresh

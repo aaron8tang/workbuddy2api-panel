@@ -22,11 +22,27 @@ import (
 // 长流式响应可能超过常规 timeout）。
 type Upstream struct {
 	HTTP *http.Client
+	// UserAgent 出站 UA 覆盖（config autoclaw.user_agent）；空 = 不设 UA 头
+	//（Go http 默认；对话链品牌头组本身无 UA 要求）。所有出站链统一注入。
+	UserAgent string
 }
 
 // NewUpstream 生产默认。
 func NewUpstream() *Upstream {
 	return &Upstream{HTTP: &http.Client{Timeout: 0}} // 总超时交给 context
+}
+
+// uaHeader 头组未显式带 User-Agent 且配置非空时返回追加项；否则 nil。
+func (u *Upstream) uaHeader(headers [][2]string) [][2]string {
+	if u == nil || u.UserAgent == "" {
+		return nil
+	}
+	for _, kv := range headers {
+		if strings.EqualFold(kv[0], "User-Agent") {
+			return nil
+		}
+	}
+	return [][2]string{{"User-Agent", u.UserAgent}}
 }
 
 // doJSON 发 JSON 请求（带签名头或品牌头由调用方给全）。
@@ -44,6 +60,9 @@ func (u *Upstream) doJSON(method, url string, headers [][2]string, payload any) 
 		return nil, 0, err
 	}
 	for _, kv := range headers {
+		req.Header.Set(kv[0], kv[1])
+	}
+	for _, kv := range u.uaHeader(headers) {
 		req.Header.Set(kv[0], kv[1])
 	}
 	resp, err := u.HTTP.Do(req)
@@ -262,6 +281,9 @@ func (u *Upstream) ChatForward(cred *Credential, routeModel string, payload []by
 		return nil, err
 	}
 	for _, kv := range headers {
+		req.Header.Set(kv[0], kv[1])
+	}
+	for _, kv := range u.uaHeader(headers) {
 		req.Header.Set(kv[0], kv[1])
 	}
 	// 对话不设总超时（connect 30s / read 600s 语义由 transport 层承担）。
