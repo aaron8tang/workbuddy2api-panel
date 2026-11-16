@@ -27,6 +27,7 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/autoclaw"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/codearts"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/comate"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/doubao"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/httpauth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/livecfg"
@@ -72,6 +73,9 @@ type Config struct {
 
 	// Loomy 讯飞 Loomy 渠道门面（nil = 渠道未启用，不注册 /panel/api/loomy/* 端点）。
 	Loomy *loomy.Gateway
+
+	// Comate 百度 Comate 渠道门面（nil = 渠道未启用，不注册 /panel/api/comate/* 端点）。
+	Comate *comate.Gateway
 
 	// 华为云两渠道门面（nil = 渠道未启用，不注册对应 /panel/api/* 端点）。
 	CodeArts  *codearts.Gateway
@@ -512,6 +516,10 @@ func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
 	// 模型组 chips 可直接点选进组（组白名单按裸名判等，天然兼容）。
 	if p.cfg.Loomy != nil && p.cfg.Loomy.HasAccounts() {
 		out = append(out, p.cfg.Loomy.ModelEntries()...)
+	}
+	// Comate 渠道：同 Loomy 口径（有账号才透出）。条目 id 带 comate: 前缀。
+	if p.cfg.Comate != nil && p.cfg.Comate.HasAccounts() {
+		out = append(out, p.cfg.Comate.ModelEntries()...)
 	}
 
 	// 华为云两渠道：同 trae/COSY 口径（有账号才透出）。条目 id 带

@@ -1975,6 +1975,31 @@ func (c *Client) modelRateAt(realm, model string, now time.Time) string {
 	return rate
 }
 
+// HasModel 报告指定域的模型目录快照里是否有该模型 ID（精确匹配，大小写敏感）。
+//
+// 数据源是 storeModelRates/storeModelRateWindows 落的 rates∪base 桶——该域
+// FetchModels 成功时整目录替换的快照，本质是「最近一次目录探测见过的模型集合」。
+// 裸名跨渠道路由用它判「这个裸模型名是否属于该域」：命中 → 该域真实拥有此模型，
+// 未命中且有其它渠道提供 → 把请求路由过去，不让该域白烧一次出站尝试。
+//
+// 已知盲区：目录里倍率与牌价均为空的模型不落桶（storeModelRates 只收可解析倍率），
+// 会误判「不存在」——cn 域模型几乎都带牌价，影响可忽略。快照整体为空（该域从未
+// 探测过）时返回 false，调用方（server 裸名路由）据此回退「cn 优先」的老行为——
+// 宁可走老路，不做无据猜测。
+func (c *Client) HasModel(realm, model string) bool {
+	if c == nil || model == "" {
+		return false
+	}
+	c.effortsMu.RLock()
+	defer c.effortsMu.RUnlock()
+	k := realmKey(realm)
+	if _, ok := c.modelRates[k][model]; ok {
+		return true
+	}
+	_, ok := c.modelRateBase[k][model]
+	return ok
+}
+
 // EffortSnapshot 按 realm 导出 effort 能力缓存（远端探测下发值），
 // 供面板/路由层查询「该模型实际支持哪几档思考」。返回副本；桶未填充 → nil。
 func (c *Client) EffortSnapshot(realm string) (efforts map[string][]string, defaults map[string]string) {

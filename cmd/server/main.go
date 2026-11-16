@@ -21,6 +21,7 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/autoclaw"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/codearts"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/comate"
 	cosypool "github.com/linguo2625469/workbuddy2api-panel/internal/cosy"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/doubao"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/livecfg"
@@ -317,6 +318,7 @@ func main() {
 	var qodercnGw *qodercn.Gateway
 	var qwenworkGw *qwenwork.Gateway
 	var loomyGw *loomy.Gateway
+	var comateGw *comate.Gateway
 	var codeartsGw *codearts.Gateway
 	var doubaoGw *doubao.Gateway
 	var officeaceGw *officeace.Gateway
@@ -410,6 +412,29 @@ func main() {
 			ErrCooldown: durs.Err, DefaultModel: cfg.Loomy.DefaultModel,
 		})
 		logCosyBoot("loomy", dir, len(loomyGw.Pool().List()))
+	}
+	// Comate 渠道（百度 Comate）：license key 导入制 + conversation/task/execute
+	// 三连对话。无签到/积分概念，不挂 balanceHooks / 渠道签到钩子。
+	if cfg.Comate.Enabled {
+		dir := cfg.Comate.AuthDir
+		if dir == "" {
+			dir = cfg.AuthDir
+		}
+		state := cfg.Comate.StateFile
+		if state == "" {
+			state = stateSibling(cfg.StateFile, "comate_state.json")
+		}
+		cp := cosypool.NewPool(state)
+		durs := cfg.CosyDurs["comate"]
+		cc := comate.NewClient()
+		cc.UserAgent = cfg.Comate.UserAgent
+		comateGw = comate.New(comate.Config{
+			Pool: cp, Upstream: cc, AuthDir: dir,
+			MaxRotate:    cfg.Comate.MaxRotate,
+			SoftCooldown: durs.Soft, ErrThreshold: cfg.Comate.ErrThreshold,
+			ErrCooldown: durs.Err, DefaultModel: cfg.Comate.DefaultModel,
+		})
+		logCosyBoot("comate", dir, len(comateGw.Pool().List()))
 	}
 
 	// ---------------------------------------------------------------------------
@@ -644,6 +669,7 @@ func main() {
 		QoderCN:  qodercnGw,
 		QwenWork: qwenworkGw,
 		Loomy:    loomyGw,
+		Comate:   comateGw,
 		// 华为云两渠道门面（nil = 渠道关闭）。
 		CodeArts:  codeartsGw,
 		OfficeAce: officeaceGw,
@@ -699,6 +725,7 @@ func main() {
 		QoderCN:  qodercnGw,
 		QwenWork: qwenworkGw,
 		Loomy:    loomyGw,
+		Comate:   comateGw,
 		// 华为云两渠道门面（nil = 渠道关闭：前缀恒 404，零回归）。
 		CodeArts:  codeartsGw,
 		OfficeAce: officeaceGw,
@@ -1020,6 +1047,10 @@ func restartRequiredFields(c *Config) []string {
 	out = append(out, "loomy.enabled", "loomy.auth_dir", "loomy.state_file",
 		"loomy.max_rotate", "loomy.hard_cooldown", "loomy.soft_cooldown",
 		"loomy.err_threshold", "loomy.err_cooldown", "loomy.default_model", "loomy.user_agent")
+	// Comate 同 COSY 口径：池/网关都是装配期对象，改动需重启（无积分体系，无 hard_cooldown）。
+	out = append(out, "comate.enabled", "comate.auth_dir", "comate.state_file",
+		"comate.max_rotate", "comate.soft_cooldown",
+		"comate.err_threshold", "comate.err_cooldown", "comate.default_model", "comate.user_agent")
 	// 华为云两渠道同 trae 口径：池/网关/回调监听都是装配期对象，改动需重启。
 	out = append(out, "codearts.enabled", "codearts.auth_dir", "codearts.callback_port",
 		"codearts.max_rotate", "codearts.quota_cooldown", "codearts.rate_cooldown",

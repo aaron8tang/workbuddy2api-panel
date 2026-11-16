@@ -85,6 +85,11 @@ func (h *Handler) channelByName(name string) channelChat {
 			return nil
 		}
 		return h.cfg.Loomy
+	case "comate":
+		if h.cfg.Comate == nil {
+			return nil
+		}
+		return h.cfg.Comate
 	case "codearts":
 		if h.cfg.CodeArts == nil {
 			return nil
@@ -180,7 +185,7 @@ func (h *Handler) failoverExcluded(name string) bool {
 // failoverOrder 渠道转移顺序（渠道表的稳定次序；用于无模型组时的退化路径）。
 // cn/global 走主链路，不在此列——主链路轮转在 chatCompletions 内部，无法作为
 // 一个「渠道网关」被调用。
-var failoverOrder = []string{"trae", "qodercn", "qoder", "qwenwork", "codearts", "officeace", "doubao", "autoclaw", "loomy"}
+var failoverOrder = []string{"trae", "qodercn", "qoder", "qwenwork", "codearts", "officeace", "doubao", "autoclaw", "loomy", "comate"}
 
 // failoverCandidates 生成本次请求的转移候选（已按优先级排序、已过滤不可用渠道）。
 //
@@ -234,9 +239,19 @@ func (h *Handler) failoverCandidates(grp *modelgroup.Group, curRealm, bareModel 
 // 继续下一个。
 func (h *Handler) failoverDispatch(w http.ResponseWriter, r *http.Request, body []byte,
 	grp *modelgroup.Group, curRealm, bareModel string, st *chatStat) bool {
+	return h.failoverDispatchCands(w, r, body, h.failoverCandidates(grp, curRealm, bareModel), curRealm, "failover", st)
+}
+
+// failoverDispatchCands 候选循环（failoverDispatch 的可注入候选版）：裸名跨渠道
+// 路由（route_bare.go）自行按「渠道有该模型 + 可服务」生成候选后走同一循环——
+// 逐候选 setReasoningEffort → tryChannel，未写响应（账号全冷却/网关未开流即退出）
+// 视为失败继续下一个；全部失败返回 false，调用方落回原路径拿诚实错误。label 仅
+// 用于日志行前缀（"failover" / "bare-route"），便于运行日志区分两种派发来源。
+func (h *Handler) failoverDispatchCands(w http.ResponseWriter, r *http.Request, body []byte,
+	cands []failoverCand, curRealm, label string, st *chatStat) bool {
 	maxCh := h.cfg.Failover.MaxChannels
 	tried := 0
-	for _, c := range h.failoverCandidates(grp, curRealm, bareModel) {
+	for _, c := range cands {
 		if maxCh > 0 && tried >= maxCh {
 			break
 		}
@@ -245,11 +260,11 @@ func (h *Handler) failoverDispatch(w http.ResponseWriter, r *http.Request, body 
 		if c.effort != "" {
 			attempt = setReasoningEffortField(attempt, c.effort)
 		}
-		log.Printf("INFO: [server] failover %s -> %s (model=%s)", curRealm, c.realm, c.bareModel)
+		log.Printf("INFO: [server] %s %s -> %s (model=%s)", label, curRealm, c.realm, c.bareModel)
 		if h.tryChannel(c.gw, w, r, attempt, c.bareModel, c.realm, st) {
 			return true
 		}
-		log.Printf("WARN: [server] failover %s produced no response, trying next channel", c.realm)
+		log.Printf("WARN: [server] %s %s produced no response, trying next channel", label, c.realm)
 	}
 	return false
 }

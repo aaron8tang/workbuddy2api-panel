@@ -363,7 +363,7 @@ let lastPackagesAt = 0;
 let expFetching = false;                       // 到期卡片在途标记（防重复打上游）
 const EXP_FRESH_MS = 2 * 60 * 1000;            // 缓存新鲜窗口：2 分钟内复用
 
-const TITLES = { accounts: '账号池', trae: 'TRAE 渠道', cosy: 'Qoder 渠道', loomy: 'Loomy 渠道', apichan: 'API 渠道', usage: '用量', packages: '积分构成', taskscenter: '任务中心', models: '模型与档位', config: '配置', logs: '运行日志' };
+const TITLES = { accounts: '账号池', trae: 'TRAE 渠道', cosy: 'Qoder 渠道', loomy: 'Loomy 渠道', comate: 'Comate 渠道', apichan: 'API 渠道', usage: '用量', packages: '积分构成', taskscenter: '任务中心', models: '模型与档位', config: '配置', logs: '运行日志' };
 function go(v) {
   view = v;
   document.querySelectorAll('.view').forEach(s => s.hidden = s.id !== 'view-' + v);
@@ -378,6 +378,7 @@ function go(v) {
   if (v === 'trae') loadTrae();
   if (v === 'cosy') loadCosy();
   if (v === 'loomy') loadLoomy();
+  if (v === 'comate') loadComate();
   if (v === 'apichan') loadApiChan();
   // 到期提醒卡片不再「打开账号池就自动查」：逐账号实时查上游，账号一多打开面板
   // 就卡死。数据只由卡片上的「检查」按钮显式触发；卡片初始隐藏。
@@ -985,7 +986,7 @@ function mgRenderChips() {
   //   - 渠道前缀条目（trae:/qoder:/.../doubao:）
   //   - 图像生成条目（image_generation 标记，/v1/images/* 专用）
   //   - cn:/global: 前缀条目（模型组条目本就写全前缀形态，chips 应给出同样的值）
-  const PREFIXED = /^(trae|qoder|qodercn|qwenwork|codearts|officeace|autoclaw|doubao|loomy|cn|global):/;
+  const PREFIXED = /^(trae|qoder|qodercn|qwenwork|codearts|officeace|autoclaw|doubao|loomy|comate|cn|global):/;
   const chipList = mdAll.slice(0, 80);
   for (const m of mdAll.slice(80)) {
     if (PREFIXED.test(String(m.id || '')) || m.image_generation) chipList.push(m);
@@ -1945,6 +1946,93 @@ $('btnLoomyModels').onclick = async () => {
   finally { b.disabled = false; }
 };
 
+/* ── Comate 渠道（百度 Comate：license key 导入制，无登录流/无签到/无积分）──
+   独立视图（左侧「Comate 渠道」）：凭证就是 license key（UUID 形态），粘贴即导入。
+   账号行操作复用 cosy-* 事件委托（后端 handler 同形态），无余额列/积分按钮。 */
+let comateEnabled = null; // null=未知（未探测）
+
+async function loadComate(quiet) {
+  const box = $('cosyBox-comate');
+  let st = null;
+  try { st = await api('comate/status'); }
+  catch (e) {
+    if (!String(e.message).includes('404')) {
+      if (!quiet) toast('读取 Comate 渠道状态失败：' + e.message, 'err');
+      return;
+    }
+  }
+  comateEnabled = !!st;
+  box.hidden = !st;
+  $('comateDisabled').hidden = !!st;
+  if (!st) return;
+  $('cosyNote-comate').textContent = st.servable ? '渠道可服务' : (st.has_accounts ? '账号均在冷却/禁用' : '暂无账号');
+  await renderComateAccounts(quiet);
+}
+
+async function renderComateAccounts(quiet) {
+  const tb = $('cosyBody-comate');
+  let list;
+  try { list = (await api('comate/accounts')).accounts || []; }
+  catch (e) {
+    if (!quiet) toast('读取 Comate 账号失败：' + e.message, 'err');
+    return;
+  }
+  if (!list.length) {
+    tb.innerHTML = '<tr><td colspan="4"><div class="empty"><div class="big">Comate 账号是空的</div>点右上角「导入 Key」粘贴 license key（UUID 形态，如 07523be7-8390-402e-840c-adfbbd1a8ed7，长期有效）</div></td></tr>';
+    return;
+  }
+  tb.innerHTML = list.map(s => {
+    let cls = '', tag;
+    if (s.disabled) { cls = 'off'; tag = '<span class="tag bad">已禁用</span>'; }
+    else if (s.cooling) { cls = 'cool'; tag = '<span class="tag warn">冷却中</span>'; }
+    else tag = '<span class="tag ok">可用</span>';
+    const note = s.reason ? '<div class="hint" style="font-size:11.5px;color:var(--ink-3);margin-top:3px">' + esc(s.reason) + '</div>' : '';
+    const name = s.nickname ? esc(s.nickname) : '<span class="hint">未命名</span>';
+    const uidShort = s.uid.length > 12 ? s.uid.slice(0, 12) + '…' : s.uid;
+    const err = s.err_count ? ' · 连败 ' + s.err_count : '';
+    const imp = s.updated_at > 0 ? new Date(s.updated_at * 1000).toLocaleString() : '—';
+    const toggle = s.disabled
+      ? '<button class="xs" data-a="cosy-enable" data-ch="comate" data-u="' + esc(s.uid) + '">启用</button>'
+      : '<button class="xs" data-a="cosy-disable" data-ch="comate" data-u="' + esc(s.uid) + '">禁用</button>';
+    return '<tr class="' + cls + '" title="uid: ' + esc(s.uid) + '">' +
+      '<td class="mark" aria-hidden="true"><i></i></td>' +
+      '<td>' + name +
+        '<div class="hint" style="font-size:11.5px;color:var(--ink-3)">' + esc(uidShort) + (s.key_tail ? ' · key ' + esc(s.key_tail) : '') + err + '</div>' + note + '</td>' +
+      '<td>' + tag + '</td>' +
+      '<td>' + imp + '</td>' +
+      '<td class="c-acts">' +
+      toggle +
+      '<button class="xs" data-a="cosy-refresh" data-ch="comate" data-u="' + esc(s.uid) + '">探活</button>' +
+      '<button class="xs ghost" data-a="cosy-json" data-ch="comate" data-u="' + esc(s.uid) + '">凭证</button>' +
+      '<button class="xs ghost danger" data-a="cosy-del" data-ch="comate" data-u="' + esc(s.uid) + '">移除</button></td>' +
+      '</tr>';
+  }).join('');
+}
+
+/* Comate 导入（单行粘贴 license key 即可，也接受 {"key":...} JSON）与模型目录刷新 */
+$('btnComateImportToggle').onclick = () => { $('comateImportPad').hidden = !$('comateImportPad').hidden; };
+$('btnComateImport').onclick = async () => {
+  const t = $('comateImportText').value.trim();
+  const note = $('comateImportNote');
+  if (!t) { note.textContent = '请先粘贴 license key'; return; }
+  note.textContent = '导入中…';
+  try {
+    const r = await api('comate/accounts/import', { method: 'POST', body: JSON.stringify({ json: t }) });
+    note.textContent = '';
+    $('comateImportText').value = '';
+    $('comateImportPad').hidden = true;
+    toast('已添加 Comate 账号 ' + (r.uid || ''), 'ok');
+    loadComate(true);
+  } catch (e) { note.textContent = '导入失败：' + e.message; }
+};
+$('btnComateModels').onclick = async () => {
+  const b = $('btnComateModels');
+  b.disabled = true;
+  try { const r = await api('comate/models/refresh', { method: 'POST' }); toast('模型目录已刷新：' + r.count + ' 个', 'ok'); }
+  catch (e) { toast('刷新失败（无可用账号或上游异常）：' + e.message, 'err'); }
+  finally { b.disabled = false; }
+};
+
 /* 账号表列数：三渠道（qoder/qodercn/qwenwork）有「余额」列，其余无。 */
 function cosyCols(ch) { return (ch === 'qoder' || ch === 'qodercn' || ch === 'qwenwork') ? 6 : 5; }
 async function renderCosyAccounts(ch, quiet) {
@@ -2052,7 +2140,7 @@ document.addEventListener('click', async ev => {
     try {
       await api(ch + '/accounts/' + enc, { method: 'PATCH', body: JSON.stringify({ action: act === 'cosy-enable' ? 'enable' : 'disable' }) });
       toast(act === 'cosy-enable' ? '已启用' : '已禁用', 'ok');
-      loadCosy(true);
+      ch === 'comate' ? loadComate(true) : loadCosy(true);
     } catch (e) { toast('操作失败：' + e.message, 'err'); b.disabled = false; }
     return;
   }
@@ -2074,10 +2162,11 @@ document.addEventListener('click', async ev => {
     try {
       const r = await api(ch + '/accounts/' + enc + '/refresh', { method: 'POST' });
       // doubao 的 refresh 是 sessionid 有效性探测（返回 ok 布尔），不是续期；
-      // loomy 的 refresh 是探活 + 积分回写（session 不存在续期概念）。
+      // loomy 的 refresh 是探活 + 积分回写（session 不存在续期概念）；
+      // comate 的 refresh 是 license key 探活（无积分回写）。
       if (ch === 'doubao') toast(r.ok ? 'sessionid 有效' : 'sessionid 已失效，请重新导入', r.ok ? 'ok' : 'err');
-      else toast(ch === 'loomy' ? '已刷新（探活通过，积分已回写）' : 'Token 已刷新', 'ok');
-      loadCosy(true);
+      else toast(ch === 'loomy' ? '已刷新（探活通过，积分已回写）' : ch === 'comate' ? '已刷新（key 探活通过）' : 'Token 已刷新', 'ok');
+      ch === 'comate' ? loadComate(true) : loadCosy(true);
     } catch (e) { toast('刷新失败：' + e.message, 'err'); }
     finally { b.disabled = false; b.textContent = idle; }
     return;
@@ -2165,7 +2254,7 @@ document.addEventListener('click', async ev => {
     try {
       await api(ch + '/accounts/' + enc, { method: 'DELETE' });
       toast('已移除', 'ok');
-      loadCosy(true);
+      ch === 'comate' ? loadComate(true) : loadCosy(true);
     } catch (e) { toast('移除失败：' + e.message, 'err'); b.disabled = false; }
   }
 });

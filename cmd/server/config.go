@@ -342,6 +342,29 @@ type Config struct {
 		UserAgent string `json:"user_agent"`
 	} `json:"loomy"`
 
+	// Comate 百度 Comate 渠道段：license key 导入制 + conversation/task/execute
+	// 三连对话（SSE → 翻译成 OpenAI chunk）。凭证 comate-<uid>.json（key 即账号
+	// 本体，长期有效）。模型以 "comate:" 前缀暴露。
+	Comate struct {
+		Enabled bool `json:"enabled"`
+		// AuthDir 凭证目录（comate-*.json）；空 = 跟随顶层 auth_dir。
+		AuthDir string `json:"auth_dir"`
+		// StateFile 账号池状态文件；默认 ./data/comate_state.json。
+		StateFile string `json:"state_file"`
+		// MaxRotate 单请求最多换号次数；0 = 3。
+		MaxRotate int `json:"max_rotate"`
+		// SoftCooldown 429 限流软冷却；空 = "2m"。（无 hard_cooldown——Comate 无积分体系）
+		SoftCooldown string `json:"soft_cooldown"`
+		// ErrThreshold 连续错误熔断阈值；0 = 3。
+		ErrThreshold int `json:"err_threshold"`
+		// ErrCooldown 错误熔断冷却；空 = "5m"。
+		ErrCooldown string `json:"err_cooldown"`
+		// DefaultModel model 缺省/"auto" 时的默认模型；空 = "deepseek-v4-flash"。
+		DefaultModel string `json:"default_model"`
+		// UserAgent 出站 UA 覆盖；空 = 渠道默认（"axios/1.16.1"，插件特征 UA）。
+		UserAgent string `json:"user_agent"`
+	} `json:"comate"`
+
 	// CodeArts 华为云 CodeArts 渠道段：STS OAuth PKCE+DPoP 登录、SDK-HMAC-SHA256
 	// 签名出站、3 路并发会话心跳。模型以 "codearts:" 前缀暴露。
 	CodeArts struct {
@@ -600,6 +623,9 @@ func Default() *Config {
 	// Loomy 缺省：开关默认开（无账号即天然不服务）。
 	c.Loomy.Enabled = true
 	c.Loomy.DefaultModel = "spark-x2.6"
+	// Comate 缺省：开关默认开（无账号即天然不服务）。
+	c.Comate.Enabled = true
+	c.Comate.DefaultModel = "deepseek-v4-flash"
 	// 华为云两渠道缺省：开关默认开（无账号即天然不服务）。
 	c.CodeArts.Enabled = true
 	c.CodeArts.CallbackPort = "18081"
@@ -1078,7 +1104,23 @@ func (c *Config) normalizeCosy() error {
 		}
 		d.Err = dur
 	}
-	c.CosyDurs["loomy"] = d
+	// Comate 冷却时长（独立段；无 hard_cooldown——无积分体系，Hard 恒默认不使用）。
+	dc := CosyDurations{Hard: 12 * time.Hour, Soft: 2 * time.Minute, Err: 5 * time.Minute}
+	if v := strings.TrimSpace(c.Comate.SoftCooldown); v != "" {
+		dur, err := time.ParseDuration(v)
+		if err != nil || dur <= 0 {
+			return fmt.Errorf("comate.soft_cooldown: %q 不是合法正时长", c.Comate.SoftCooldown)
+		}
+		dc.Soft = dur
+	}
+	if v := strings.TrimSpace(c.Comate.ErrCooldown); v != "" {
+		dur, err := time.ParseDuration(v)
+		if err != nil || dur <= 0 {
+			return fmt.Errorf("comate.err_cooldown: %q 不是合法正时长", c.Comate.ErrCooldown)
+		}
+		dc.Err = dur
+	}
+	c.CosyDurs["comate"] = dc
 	return nil
 }
 

@@ -23,10 +23,12 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/autoclaw"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/codearts"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/comate"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/doubao"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/httpauth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/livecfg"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/loomy"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/modelgroup"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/officeace"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
@@ -34,7 +36,6 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/promptcache"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/qoder"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/qodercn"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/loomy"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/qwenwork"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/reqlog"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/session"
@@ -105,6 +106,11 @@ type Config struct {
 	// Loomy 讯飞 Loomy 渠道门面（可选；nil = 渠道关闭）。"loomy:" 前缀模型名
 	// 分发到 Loomy（loomyad.xunfei.cn OpenAI 兼容，session token 认证）。
 	Loomy *loomy.Gateway
+
+	// Comate 百度 Comate 渠道门面（可选；nil = 渠道关闭）。"comate:" 前缀模型名
+	// 分发到 Comate（comate.baidu.com conversation/task/execute 三连，license key
+	// 认证，SSE 翻译成 OpenAI chunk）。
+	Comate *comate.Gateway
 
 	// CodeArts / OfficeAce 华为云两渠道门面（可选；nil = 渠道关闭）。
 	// 语义同 Trae："codearts:"/"officeace:" 前缀模型名分发到对应子系统。
@@ -191,6 +197,8 @@ type Handler struct {
 	// wafIP WAF IP 级拦截状态机（fail-fast，wafip.go）：短窗多号 WAF 403 →
 	// 激活期轮转遇 WAF 403 直接终止（不放大请求量）。进程内状态、重启清零。
 	wafIP wafIPGate
+	// bareRoute 裸模型名 → 渠道索引缓存（route_bare.go，60s TTL）。
+	bareRoute bareRouteCache
 }
 
 // NewHandler 构建 handler。
@@ -342,6 +350,7 @@ func (h *Handler) healthz(w http.ResponseWriter, r *http.Request) {
 		"qodercn":   h.cfg.QoderCN != nil && h.cfg.QoderCN.Servable(),
 		"qwenwork":  h.cfg.QwenWork != nil && h.cfg.QwenWork.Servable(),
 		"loomy":     h.cfg.Loomy != nil && h.cfg.Loomy.Servable(),
+		"comate":    h.cfg.Comate != nil && h.cfg.Comate.Servable(),
 		"codearts":  h.cfg.CodeArts != nil && h.cfg.CodeArts.Servable(),
 		"officeace": h.cfg.OfficeAce != nil && h.cfg.OfficeAce.Servable(),
 		"doubao":    h.cfg.Doubao != nil && h.cfg.Doubao.Servable(),
@@ -674,6 +683,10 @@ func (h *Handler) modelList() []map[string]any {
 	if h.cfg.Loomy != nil && h.cfg.Loomy.HasAccounts() {
 		out = append(out, h.cfg.Loomy.ModelEntries()...)
 	}
+	// Comate 渠道名单：同 trae 口径（nil 或无账号不追加，零回归）。
+	if h.cfg.Comate != nil && h.cfg.Comate.HasAccounts() {
+		out = append(out, h.cfg.Comate.ModelEntries()...)
+	}
 	// 华为云两渠道名单：同 trae 口径（nil 或无账号不追加，零回归）。
 	if h.cfg.CodeArts != nil && h.cfg.CodeArts.HasAccounts() {
 		out = append(out, h.cfg.CodeArts.ModelEntries()...)
@@ -963,7 +976,7 @@ func (h *Handler) groupModelPriority(g *modelgroup.Group) []string {
 		cands = append(cands, cand{
 			model: entry, rate: v, known: err == nil,
 			expiry: expiry, expOK: expOK,
-			boost: cosyBoost && (realm == "qoder" || realm == "qodercn"),
+			boost:   cosyBoost && (realm == "qoder" || realm == "qodercn"),
 			apiTier: tier,
 		})
 	}
@@ -1051,6 +1064,11 @@ func (h *Handler) cosyChannel(realm string) (cosyChannelChat, string) {
 			return nil, "loomy"
 		}
 		return h.cfg.Loomy, "loomy"
+	case "comate":
+		if h.cfg.Comate == nil {
+			return nil, "comate"
+		}
+		return h.cfg.Comate, "comate"
 	}
 	return nil, ""
 }
@@ -1096,7 +1114,7 @@ func (h *Handler) groupDefaultModel(g *modelgroup.Group) (string, string) {
 		// COSY 协议族条目：同 trae 口径——渠道关闭或无可服务账号时跳过
 		//（cosy 池无主池的模型级冷却语义，不查 ModelBlocked）。
 		switch realm {
-		case "qoder", "qodercn", "qwenwork", "loomy":
+		case "qoder", "qodercn", "qwenwork", "loomy", "comate":
 			gw, _ := h.cosyChannel(realm)
 			if gw == nil {
 				continue
@@ -1115,6 +1133,10 @@ func (h *Handler) groupDefaultModel(g *modelgroup.Group) (string, string) {
 					continue
 				}
 			case *loomy.Gateway:
+				if !ch.Servable() {
+					continue
+				}
+			case *comate.Gateway:
 				if !ch.Servable() {
 					continue
 				}
@@ -1148,6 +1170,51 @@ func (h *Handler) groupDefaultModel(g *modelgroup.Group) (string, string) {
 		return order[0], g.EffortOf(bare)
 	}
 	return "", ""
+}
+
+// groupCanonicalByPriority 组内裸名 → 条目归一化（调度优先级序）。
+//
+// 白名单命中后把裸名归一化到组内条目原文。与 CanonicalOf 的差异在多渠道同名
+// 场景：组内 qodercn:x 与 loomy:x 并存时，CanonicalOf 恒返回书写顺序首个，这里
+// 沿 groupModelPriority 的排序结果（临期层 → COSY 兜底层 → 倍率升序）取第一个
+// 「裸名匹配且所属渠道可服务」的条目——裸名请求自动落到当下最恰当的渠道。
+// 服务性判定复用 servableByName/realmServable（与 failover/组 default 同口径）；
+// cn 条目额外看模型级冷却（ModelBlocked）：cn 侧 6004/11102 负缓存阻塞时同裸名
+// 改道其它渠道，与跨渠道失败转移的语义互补。
+//
+// 回落：排序候选全部不可服务时退回 CanonicalOf 既有首匹配——让请求走到原渠道
+// 拿诚实的渠道错误，而不是凭空 404；单渠道命中场景与 CanonicalOf 结果一致
+// （零回归）。显式带前缀点名（requested 与条目原文全等）仍严格按名命中，绝不改道。
+func (h *Handler) groupCanonicalByPriority(g *modelgroup.Group, bare, requested string) string {
+	// 全等分支先行（与 CanonicalOf 一致）：客户端点名条目原文（含渠道前缀）时
+	// 精确命中，不参与优先级择优。
+	for _, m := range g.Models {
+		if mm, _ := modelgroup.SplitEffort(m); mm == requested {
+			return mm
+		}
+	}
+	for _, m := range h.groupModelPriority(g) {
+		entry, _ := modelgroup.SplitEffort(m)
+		if modelgroup.BareOf(entry) != bare {
+			continue
+		}
+		realm, _ := resolveModel(entry)
+		if realm == "cn" || realm == "global" {
+			// 主池条目：模型级冷却 + 域健康度门控（同 groupDefaultModel 口径）。
+			// 冷却/全停时跳到排序中的下一个渠道条目；全部不可服务走末尾回落。
+			if h.cfg.Pool != nil && h.cfg.Pool.ModelBlocked(bare).Blocked {
+				continue
+			}
+			if !h.realmServable(realm) {
+				continue
+			}
+			return entry
+		}
+		if h.servableByName(realm) {
+			return entry
+		}
+	}
+	return g.CanonicalOf(bare, requested)
 }
 
 // apiDefaultChain 组内 api 条目的升档链（按 groupModelPriority 顺序，即档位
@@ -1270,7 +1337,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request, groupN
 			// 白名单（Allows/BareOf 按裸名判等），但裸名会被 resolveModel 路由
 			// 到 cn 主池；组语义是「条目即渠道」，必须按条目原文（含域前缀）
 			// 分发。cn 条目改写后仍解析为 cn，行为零回归。
-			if canon := grp.CanonicalOf(bare, peek.Model); canon != "" && canon != peek.Model {
+			// 归一化按调度优先级序择优（groupCanonicalByPriority）：多渠道提供
+			// 同名裸模型时（qodercn:x 与 loomy:x 并存）按 groupModelPriority 动态
+			// 择优，而非书写顺序首匹配；显式带前缀点名仍严格按名命中。
+			if canon := h.groupCanonicalByPriority(grp, bare, peek.Model); canon != "" && canon != peek.Model {
 				body = setModelField(body, canon)
 				peek.Model = canon
 			}
@@ -1375,7 +1445,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request, groupN
 			st.status = obs.status
 		}
 		return
-	} else if realm == "qoder" || realm == "qodercn" || realm == "qwenwork" || realm == "loomy" {
+	} else if realm == "qoder" || realm == "qodercn" || realm == "qwenwork" || realm == "loomy" || realm == "comate" {
 		st.status = http.StatusNotFound
 		st.outcome = reqlog.OutcomeHTTPError
 		writeOpenAIError(w, http.StatusNotFound, "unknown_model",
@@ -1449,6 +1519,18 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request, groupN
 		writeOpenAIError(w, http.StatusNotFound, "unknown_model",
 			"api channel registry is not configured (add channels in panel: API 渠道)")
 		return
+	}
+
+	// 裸名跨渠道路由（route_bare.go）：裸名不是 cn 域已知模型、而其它渠道的模型
+	// 目录里有它时，直接派发到恰当渠道（failoverOrder 序 + 可服务门控，未写出
+	// 响应即换下一渠道），不再让 cn 主池白烧一次尝试等上游报 unknown model。
+	// cn 目录快照为空（启动后从未探测）或全渠道无此模型 → 原样落 cn 老路径
+	//（拿到上游原始错误，零回归）；真 cn 模型 HasModel 命中，根本不进此分支。
+	if realm == "cn" && bareModel != "" && bareModel != "default" &&
+		(h.cfg.Upstream == nil || !h.cfg.Upstream.HasModel("cn", bareModel)) {
+		if h.dispatchBareCrossChannel(w, r, body, bareModel, st) {
+			return
+		}
 	}
 
 	tried := map[string]bool{}
@@ -2088,8 +2170,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request, groupN
 }
 
 // normalizeDeveloperRoles 把请求体 messages 里的 developer 角色统一归一为 system
-//（realm 分发前的全局兜底，见 chatCompletions 内注释）。返回 nil = 无需改写
-//（坏 JSON / 无 messages / 无 developer），调用方保持原 body。
+// （realm 分发前的全局兜底，见 chatCompletions 内注释）。返回 nil = 无需改写
+// （坏 JSON / 无 messages / 无 developer），调用方保持原 body。
 func normalizeDeveloperRoles(body []byte) []byte {
 	if len(body) == 0 {
 		return nil

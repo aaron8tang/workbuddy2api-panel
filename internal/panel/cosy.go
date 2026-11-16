@@ -92,6 +92,22 @@ func (p *Panel) cosyRoutes() {
 		p.mux.HandleFunc("POST "+prefix+"/accounts/{uid}/credits", p.withAuth(g.CreditsHandler))
 		p.mux.HandleFunc("POST "+prefix+"/models/refresh", p.withAuth(g.ModelsRefreshHandler))
 	}
+	// Comate 渠道（comate.baidu.com）：license key 导入制（无登录流）；无签到/
+	// 积分概念，refresh 即 key 探活。handler 全部由 internal/comate 自带，
+	// 路由形态与 Loomy 一致（少一个 credits）。
+	if g := p.cfg.Comate; g != nil {
+		prefix := "/panel/api/comate"
+		p.mux.HandleFunc("GET "+prefix+"/status", p.withAuth(func(w http.ResponseWriter, r *http.Request) {
+			p.cosyStatus(w, g.Servable(), g.HasAccounts())
+		}))
+		p.mux.HandleFunc("GET "+prefix+"/accounts", p.withAuth(g.AccountsHandler))
+		p.mux.HandleFunc("POST "+prefix+"/accounts/import", p.withAuth(g.ImportHandler))
+		p.mux.HandleFunc("DELETE "+prefix+"/accounts/{uid}", p.withAuth(g.DeleteHandler))
+		p.mux.HandleFunc("PATCH "+prefix+"/accounts/{uid}", p.withAuth(g.PatchHandler))
+		p.mux.HandleFunc("POST "+prefix+"/accounts/{uid}/refresh", p.withAuth(g.RefreshHandler))
+		p.mux.HandleFunc("GET "+prefix+"/accounts/{uid}/json", p.withAuth(g.JSONHandler))
+		p.mux.HandleFunc("POST "+prefix+"/models/refresh", p.withAuth(g.ModelsRefreshHandler))
+	}
 }
 
 // cosyStatus 渠道总览（前端区块头渲染用）：enabled（网关已装配，本端点注册即真）

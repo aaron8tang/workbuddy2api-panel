@@ -629,6 +629,9 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
       <li><a href="#loomy" data-view="loomy">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 1.8 14 5v6L8 14.2 2 11V5z"/><path d="M2 5l6 3.2L14 5M8 8.2v6"/></svg>
         Loomy 渠道</a></li>
+      <li><a href="#comate" data-view="comate">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 1.8 14 5v6L8 14.2 2 11V5z"/><path d="M2 5l6 3.2L14 5M8 8.2v6"/></svg>
+        Comate 渠道</a></li>
       <li><a href="#apichan" data-view="apichan">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h6"/><circle cx="12.4" cy="11.5" r="1.6"/></svg>
         API 渠道</a></li>
@@ -1100,6 +1103,37 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
         <table class="acc">
           <thead><tr><th class="mark" aria-hidden="true"></th><th>账号</th><th>状态</th><th>积分</th><th>导入时间</th><th class="c-acts"></th></tr></thead>
           <tbody id="cosyBody-loomy"></tbody>
+        </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Comate 渠道（百度 Comate license key 导入制） -->
+    <section class="view" id="view-comate" hidden>
+      <div class="box" id="comateDisabled" hidden>
+        <header><h3>渠道未启用</h3></header>
+        <div class="pad"><div class="empty"><div class="big">Comate 渠道未启用或未装配</div>在 config.json 的 comate 段启用（缺省已启用）并重启进程后，这里可管理 Comate 账号；渠道模型以 comate: 前缀暴露。</div></div>
+      </div>
+      <div class="box" id="cosyBox-comate" hidden>
+        <header>
+          <h3>Comate <span class="hint">百度 Comate：粘贴 license key 即导入（UUID 形态，长期有效；百度账号名/设备指纹可选填于凭证 JSON）；模型以 comate: 前缀暴露；无签到/积分概念，探活即 key 校验</span></h3>
+          <span class="grow"></span>
+          <span class="note" id="cosyNote-comate"></span>
+          <button class="xs" id="btnComateImportToggle">导入 Key</button>
+          <button class="xs" id="btnComateModels" title="强制重拉动态模型目录（1 小时缓存即刻失效）">刷新模型</button>
+        </header>
+        <div class="pad" id="comateImportPad" hidden>
+          <div class="mg-row">
+            <span class="mg-label">导入</span>
+            <input id="comateImportText" class="mg-input" style="flex:1" placeholder="粘贴 license key（如 07523be7-8390-402e-840c-adfbbd1a8ed7），或 {"key":"...","user":"...","nick":"...","device":"..."} JSON">
+            <button class="xs primary" id="btnComateImport">导入</button>
+            <span class="note" id="comateImportNote"></span>
+          </div>
+        </div>
+        <div class="tbl-wrap">
+        <table class="acc">
+          <thead><tr><th class="mark" aria-hidden="true"></th><th>账号</th><th>状态</th><th>导入时间</th><th class="c-acts"></th></tr></thead>
+          <tbody id="cosyBody-comate"></tbody>
         </table>
         </div>
       </div>
