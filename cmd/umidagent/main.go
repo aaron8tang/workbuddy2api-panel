@@ -6,6 +6,14 @@
 // 变成一个可按需调用的本地能力，容器在身份缺失/临期时直接请求它，见
 // qoder.umid_agent_url。
 //
+// 构建（宿主机 Windows，必须带 -H=windowsgui）：
+//
+//	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath \
+//	  -ldflags "-H=windowsgui -s -w" -o bin/umidagent.exe ./cmd/umidagent
+//
+// 漏掉 -H=windowsgui 会编成 CONSOLE 子系统程序，登录自启（Run 注册表）时
+// 直接弹出一个空控制台窗口——日志走 -log-file，不需要控制台。
+//
 // 启动（宿主机，建议注册为登录自启的计划任务）：
 //
 //	umidagent.exe -listen 0.0.0.0:18082 -token <共享token> \

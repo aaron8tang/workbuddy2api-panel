@@ -79,6 +79,20 @@ func (c *Credential) ControlPlaneExpiring() bool {
 	return c.ExpiresAtMs > 0 && c.ExpiresAtMs-ExpiryMargin.Milliseconds() <= time.Now().UnixMilli()
 }
 
+// NeedsRelogin 控制面凭据是否已无法靠续期自愈、只能重新登录授权。
+// 与 codearts 同口径：缺 refresh token，或 refresh token 已过期
+// （上游返回 refresh code has expired）——任何保活都刷不回来。
+// 只用于面板展示，不参与选号/续期判定。调用方负责持 c.mu。
+func (c *Credential) NeedsRelogin(now time.Time) (bool, string) {
+	if strings.TrimSpace(c.RefreshToken) == "" {
+		return true, "缺少 refresh token（无法续期，需重新登录）"
+	}
+	if _, exp, ok := c.refreshTokenExpiry(); ok && !time.Unix(exp, 0).After(now) {
+		return true, "refresh token 已过期（上游拒绝续期，需重新登录）"
+	}
+	return false, ""
+}
+
 // Signing 控制面签名凭据。
 func (c *Credential) Signing() hwauth.SigningCredential {
 	return hwauth.SigningCredential{

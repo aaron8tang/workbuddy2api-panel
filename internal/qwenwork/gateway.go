@@ -528,6 +528,7 @@ func (g *Gateway) LoginResultHandler(w http.ResponseWriter, r *http.Request) {
 	g.loginMu.Lock()
 	delete(g.logins, nonce)
 	g.loginMu.Unlock()
+	cr.attachAuthDir(g.cfg.AuthDir)
 	if g.cfg.AuthDir != "" {
 		if serr := cr.Save(g.cfg.AuthDir); serr != nil {
 			writeOpenAIError(w, http.StatusInternalServerError, "save_failed", serr.Error())
@@ -566,6 +567,7 @@ func (g *Gateway) ImportHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cr.completeFingerprint()
+	cr.attachAuthDir(g.cfg.AuthDir)
 	if _, _, derr := cr.EnsureRuntime(); derr != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "runtime_derive_failed", derr.Error())
 		return

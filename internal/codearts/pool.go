@@ -324,6 +324,11 @@ type Status struct {
 	HasRefresh bool   `json:"has_refresh"`
 	// ExpiresAtMs 控制面临期（毫秒；0 = 未知/解析失败）。
 	ExpiresAtMs int64 `json:"expires_at_ms,omitempty"`
+	// NeedRelogin 凭据已无法续期自愈（缺 RT/OAuth 上下文，或 RT 已过期），
+	// 只能重新走 Web 登录授权。面板据此打「需重新登录」标签。
+	NeedRelogin bool `json:"need_relogin,omitempty"`
+	// ReloginReason 需要重新登录的原因（NeedRelogin 为 true 时非空）。
+	ReloginReason string `json:"relogin_reason,omitempty"`
 	// CheckinDone 本地今日已签到（活动领取成功/已领取均算；跨零点自然过期）。
 	CheckinDone bool `json:"checkin_done,omitempty"`
 }
@@ -352,6 +357,9 @@ func (p *Pool) List() []Status {
 		}
 		if ms, ok := e.cred.ExpiresAtMs(); ok {
 			st.ExpiresAtMs = ms
+		}
+		if need, reason := e.cred.NeedsRelogin(now); need {
+			st.NeedRelogin, st.ReloginReason = true, reason
 		}
 		st.CheckinDone = e.lastCheckinDay == now.Format("2006-01-02")
 		out = append(out, st)

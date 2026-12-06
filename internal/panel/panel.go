@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/linguo2625469/workbuddy2api-panel/internal/aiwork"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/apichan"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/autoclaw"
@@ -86,6 +87,9 @@ type Config struct {
 
 	// AutoClaw 门面（nil = 渠道未启用，不注册对应 /panel/api/* 端点）。
 	AutoClaw *autoclaw.Gateway
+
+	// AiWork 渠道门面（nil = 渠道未启用，不注册 /panel/api/aiwork/* 端点）。
+	AiWork *aiwork.Gateway
 
 	// APIChan 用户自添加的通用 OpenAI 兼容第三方渠道注册表（nil = 渠道未启用，
 	// 不注册 /panel/api/apichannels* 端点）。编辑走 SaveConfig 落盘 + main 闭包热替换。
@@ -304,6 +308,7 @@ func (p *Panel) routes() {
 	p.hwRoutes()     // 华为云两渠道端点（各网关 nil 时为空操作）
 	p.doubaoRoutes() // 豆包工作渠道端点（网关 nil 时为空操作）
 	p.acRoutes()     // AutoClaw 渠道端点（网关 nil 时为空操作）
+	p.aiworkRoutes() // AiWork 渠道端点（网关 nil 时为空操作）
 }
 
 // ServeHTTP 统一入口：先写安全响应头再分发，保证页面、静态资源、API
@@ -538,6 +543,10 @@ func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
 	// 模型组 chips 可直接点选进组。
 	if p.cfg.AutoClaw != nil && p.cfg.AutoClaw.HasAccounts() {
 		out = append(out, p.cfg.AutoClaw.ModelEntries()...)
+	}
+	// AiWork：同口径，条目 id 带 aiwork: 前缀。
+	if p.cfg.AiWork != nil && p.cfg.AiWork.HasAccounts() {
+		out = append(out, p.cfg.AiWork.ModelEntries()...)
 	}
 
 	if len(out) == 0 {
@@ -827,12 +836,17 @@ func (p *Panel) activityAll(w http.ResponseWriter, r *http.Request) {
 }
 
 // keepaliveAll 手动触发全量 token 保活（异步执行）。
+// 闸门忙（签到/旅行/余额等批量正在跑）时回 409：旧实现无论抢没抢到都回
+// started=true，用户以为跑了，实际一次上游都没打。
 func (p *Panel) keepaliveAll(w http.ResponseWriter, r *http.Request) {
 	if p.cfg.Scheduler == nil {
 		writeErr(w, http.StatusNotImplemented, "scheduler not available")
 		return
 	}
-	go p.cfg.Scheduler.RunKeepaliveNow()
+	if ok, note := p.cfg.Scheduler.RunKeepaliveNowAsync(); !ok {
+		writeErr(w, http.StatusConflict, "全部保活未发起（闸门互斥）："+note)
+		return
+	}
 	log.Printf("panel: 手动全量保活已触发")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": true})
 }

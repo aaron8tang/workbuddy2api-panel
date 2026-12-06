@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+﻿﻿<!DOCTYPE html>
 <html lang="zh-CN" data-theme="dark">
 <head>
 <meta charset="utf-8">
@@ -619,19 +619,19 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
     <ul>
       <li><a href="#accounts" data-view="accounts" class="on">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="5.5" r="2.6"/><path d="M2.8 13.5c.6-2.6 2.7-4 5.2-4s4.6 1.4 5.2 4"/></svg>
-        账号池</a></li>
+        腾讯渠道</a></li>
       <li><a href="#trae" data-view="trae">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2.2" y="2.2" width="11.6" height="11.6" rx="2.4"/><path d="M5.4 8h5.2M8 5.4v5.2"/></svg>
-        TRAE 渠道</a></li>
+        字节渠道</a></li>
       <li><a href="#cosy" data-view="cosy">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 1.8 14 5v6L8 14.2 2 11V5z"/><path d="M2 5l6 3.2L14 5M8 8.2v6"/></svg>
-        Qoder 渠道</a></li>
-      <li><a href="#loomy" data-view="loomy">
+        阿里渠道</a></li>
+      <li><a href="#hw" data-view="hw">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 1.8 14 5v6L8 14.2 2 11V5z"/><path d="M2 5l6 3.2L14 5M8 8.2v6"/></svg>
-        Loomy 渠道</a></li>
-      <li><a href="#comate" data-view="comate">
+        华为渠道</a></li>
+      <li><a href="#other" data-view="other">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 1.8 14 5v6L8 14.2 2 11V5z"/><path d="M2 5l6 3.2L14 5M8 8.2v6"/></svg>
-        Comate 渠道</a></li>
+        其他渠道</a></li>
       <li><a href="#apichan" data-view="apichan">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h6"/><circle cx="12.4" cy="11.5" r="1.6"/></svg>
         API 渠道</a></li>
@@ -662,7 +662,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
 
   <div class="main">
     <div class="topbar">
-      <h2 id="ttl">账号池</h2>
+      <h2 id="ttl">腾讯渠道</h2>
       <span class="sep">/</span>
       <span class="meta" id="subMeta">-</span>
       <div class="grow"></div>
@@ -782,6 +782,29 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
         </table>
         </div>
       </div>
+
+      <div class="box" id="cosyBox-doubao" hidden>
+        <header>
+          <h3>豆包工作 <span class="hint">豆包（www.doubao.com）账号池：粘贴 sessionid cookie 导入（doubao-&lt;uid&gt;.json）；模型以 doubao: 前缀暴露；失败自动换号 + 连败冷却；sessionid 失效需重新从浏览器复制</span></h3>
+          <span class="grow"></span>
+          <span class="note" id="cosyNote-doubao"></span>
+          <button class="xs" id="btnCosyImportToggle-doubao">导入凭证</button>
+        </header>
+        <div class="pad" id="cosyImportPad-doubao" hidden>
+          <div class="mg-row">
+            <span class="mg-label">导入</span>
+            <textarea id="cosyImportText-doubao" class="mg-input" rows="3" style="flex:1" placeholder="粘贴 www.doubao.com 的 sessionid cookie 值（DevTools → Application → Cookies → sessionid）；也可粘贴 {&quot;session_id&quot;:&quot;...&quot;,&quot;nickname&quot;:&quot;备注&quot;}"></textarea>
+            <button class="xs primary" id="btnCosyImport-doubao">导入</button>
+            <span class="note" id="cosyImportNote-doubao"></span>
+          </div>
+        </div>
+        <div class="tbl-wrap">
+        <table class="acc">
+          <thead><tr><th class="mark" aria-hidden="true"></th><th>账号</th><th>状态</th><th>冷却至</th><th class="c-acts"></th></tr></thead>
+          <tbody id="cosyBody-doubao"></tbody>
+        </table>
+        </div>
+      </div>
     </section>
 
     <!-- API 渠道（用户自添加的通用 OpenAI 兼容第三方：api: 前缀，失败自动轮换） -->
@@ -812,11 +835,11 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
       </div>
     </section>
 
-    <!-- Qoder 渠道（COSY 协议族三渠道：qoder / qodercn / qwenwork） -->
+    <!-- 阿里渠道（COSY 协议族：qoder / qodercn / aiwork / qwenwork） -->
     <section class="view" id="view-cosy" hidden>
       <div class="box" id="cosyDisabled" hidden>
         <header><h3>渠道未启用</h3></header>
-        <div class="pad"><div class="empty"><div class="big">三个渠道均未启用或未装配</div>在 config.json 的 qoder / qodercn / qwenwork 段启用（缺省已启用）并重启进程后，这里可管理各渠道账号；渠道模型以 qoder: / qodercn: / qwenwork: 前缀暴露。</div></div>
+        <div class="pad"><div class="empty"><div class="big">四个渠道均未启用或未装配</div>在 config.json 的 qoder / qodercn / aiwork / qwenwork 段启用（缺省已启用）并重启进程后，这里可管理各渠道账号；渠道模型以 qoder: / qodercn: / aiwork: / qwenwork: 前缀暴露。</div></div>
       </div>
       <div id="cosyMain">
         <div class="box" id="cosyBox-qoder" hidden>
@@ -897,6 +920,31 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
           </div>
         </div>
 
+        <div class="box" id="cosyBox-aiwork" hidden>
+          <header>
+            <h3>AiWork <span class="hint">AiWork（aiwork-api.dtagi.cn，OpenAI 兼容）：粘贴 sk 即导入（也可粘贴完整凭证 JSON / 控制面 .env 文本）；模型以 aiwork: 前缀暴露；控制面凭证（access/refresh token）可选，仅用于查额度与签到</span></h3>
+            <span class="grow"></span>
+            <span class="note" id="cosyNote-aiwork"></span>
+            <button class="xs" id="btnCosyImportToggle-aiwork">导入凭证</button>
+            <button class="xs" id="btnCosyModels-aiwork" title="强制重拉模型目录">刷新模型</button>
+            <button class="xs" id="btnCosyCheckin-aiwork" title="每日签到领额度（后台执行，结果见运行日志；仅控制面凭证可用时生效）">全部签到</button>
+          </header>
+          <div class="pad" id="cosyImportPad-aiwork" hidden>
+            <div class="mg-row">
+              <span class="mg-label">导入</span>
+              <textarea id="cosyImportText-aiwork" class="mg-input" rows="3" style="flex:1" placeholder="粘贴 sk（sk-...），或凭证 JSON（sk / access_token / refresh_token），或 .env 文本（AGENTIX_CONFIG_MODELS_AIWORK_ROUTER_API_KEY=...）"></textarea>
+              <button class="xs primary" id="btnCosyImport-aiwork">导入</button>
+              <span class="note" id="cosyImportNote-aiwork"></span>
+            </div>
+          </div>
+          <div class="tbl-wrap">
+          <table class="acc">
+            <thead><tr><th class="mark" aria-hidden="true"></th><th>账号</th><th>状态</th><th>额度</th><th>冷却至</th><th class="c-acts"></th></tr></thead>
+            <tbody id="cosyBody-aiwork"></tbody>
+          </table>
+          </div>
+        </div>
+
         <div class="box" id="cosyBox-qwenwork" hidden>
           <header>
             <h3>千问办公 <span class="hint">设备流登录（浏览器授权页，与 CN CLI 同源）或导入解密 auth-v2.dat 凭证 JSON（qwenwork-&lt;uid&gt;.json，schemaVersion 2 形态）；模型以 qwenwork: 前缀暴露</span></h3>
@@ -935,6 +983,16 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
           </table>
           </div>
         </div>
+      </div>
+    </section>
+
+    <!-- 华为渠道（华为云：CodeArts / OfficeAce） -->
+    <section class="view" id="view-hw" hidden>
+      <div class="box" id="hwDisabled" hidden>
+        <header><h3>华为渠道未启用</h3></header>
+        <div class="pad"><div class="empty"><div class="big">CodeArts / OfficeAce 均未启用或未装配</div>在 config.json 的 codearts / officeace 段启用并重启进程后，这里可管理华为云账号；渠道模型以 codearts: / officeace: 前缀暴露。</div></div>
+      </div>
+      <div id="hwMain">
         <div class="box" id="cosyBox-codearts" hidden>
           <header>
             <h3>CodeArts <span class="hint">华为云 CodeArts：Web 登录（portal 授权后自动回调落盘）或导入凭证 JSON（codearts-&lt;uid&gt;.json）；模型以 codearts: 前缀暴露；3 路并发/账号（心跳闸门），403 额度冷却</span></h3>
@@ -970,29 +1028,6 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
           <table class="acc">
             <thead><tr><th class="mark" aria-hidden="true"></th><th>账号</th><th>状态</th><th>凭据到期</th><th class="c-acts"></th></tr></thead>
             <tbody id="cosyBody-codearts"></tbody>
-          </table>
-          </div>
-        </div>
-
-        <div class="box" id="cosyBox-doubao" hidden>
-          <header>
-            <h3>豆包工作 <span class="hint">豆包（www.doubao.com）账号池：粘贴 sessionid cookie 导入（doubao-&lt;uid&gt;.json）；模型以 doubao: 前缀暴露；失败自动换号 + 连败冷却；sessionid 失效需重新从浏览器复制</span></h3>
-            <span class="grow"></span>
-            <span class="note" id="cosyNote-doubao"></span>
-            <button class="xs" id="btnCosyImportToggle-doubao">导入凭证</button>
-          </header>
-          <div class="pad" id="cosyImportPad-doubao" hidden>
-            <div class="mg-row">
-              <span class="mg-label">导入</span>
-              <textarea id="cosyImportText-doubao" class="mg-input" rows="3" style="flex:1" placeholder="粘贴 www.doubao.com 的 sessionid cookie 值（DevTools → Application → Cookies → sessionid）；也可粘贴 {"session_id":"...","nickname":"备注"}"></textarea>
-              <button class="xs primary" id="btnCosyImport-doubao">导入</button>
-              <span class="note" id="cosyImportNote-doubao"></span>
-            </div>
-          </div>
-          <div class="tbl-wrap">
-          <table class="acc">
-            <thead><tr><th class="mark" aria-hidden="true"></th><th>账号</th><th>状态</th><th>冷却至</th><th class="c-acts"></th></tr></thead>
-            <tbody id="cosyBody-doubao"></tbody>
           </table>
           </div>
         </div>
@@ -1035,6 +1070,16 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
           </table>
           </div>
         </div>
+      </div>
+    </section>
+
+    <!-- 其他渠道（AutoClaw / Loomy / Comate） -->
+    <section class="view" id="view-other" hidden>
+      <div class="box" id="otherDisabled" hidden>
+        <header><h3>其他渠道未启用</h3></header>
+        <div class="pad"><div class="empty"><div class="big">AutoClaw / Loomy / Comate 均未启用或未装配</div>在 config.json 的 autoclaw / loomy / comate 段启用并重启进程后，这里可管理各渠道账号。</div></div>
+      </div>
+      <div id="otherMain">
         <div class="box" id="cosyBox-autoclaw" hidden>
           <header>
             <h3>AutoClaw <span class="hint">智谱 autoglm：手机验证码登录（发码 → 填验证码）或导入 token（明文 JWT / enc: 密文 / 桌面端 auth.json 整包）；模型以 autoclaw: 前缀暴露；refresh token 一次性轮换（每小时自动续）</span></h3>
@@ -1074,16 +1119,8 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
           </table>
           </div>
         </div>
-      </div>
-    </section>
 
-    <!-- Loomy 渠道（讯飞 Loomy 桌面端登录态导入制） -->
-    <section class="view" id="view-loomy" hidden>
-      <div class="box" id="loomyDisabled" hidden>
-        <header><h3>渠道未启用</h3></header>
-        <div class="pad"><div class="empty"><div class="big">Loomy 渠道未启用或未装配</div>在 config.json 的 loomy 段启用（缺省已启用）并重启进程后，这里可管理 Loomy 账号；渠道模型以 loomy: 前缀暴露。</div></div>
-      </div>
-      <div class="box" id="cosyBox-loomy" hidden>
+        <div class="box" id="cosyBox-loomy" hidden>
         <header>
           <h3>Loomy <span class="hint">讯飞 Loomy：导入桌面端登录态 auth-session.json（session/userid/phone，导入制无登录流）；模型以 loomy: 前缀暴露；session 约 14 天有效，失效需重新从桌面端登录后导出</span></h3>
           <span class="grow"></span>
@@ -1094,7 +1131,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
         <div class="pad" id="loomyImportPad" hidden>
           <div class="mg-row">
             <span class="mg-label">导入</span>
-            <textarea id="loomyImportText" class="mg-input" rows="3" style="flex:1" placeholder="粘贴 auth-session.json 内容（{"session":"...","userid":"...","phone":"..."}）；Windows 桌面端默认在 C:\Users\Public\Loomy\<hash>\userData\auth-session.json"></textarea>
+            <textarea id="loomyImportText" class="mg-input" rows="3" style="flex:1" placeholder="粘贴 auth-session.json 内容（{&quot;session&quot;:&quot;...&quot;,&quot;userid&quot;:&quot;...&quot;,&quot;phone&quot;:&quot;...&quot;}）；Windows 桌面端默认在 C:\Users\Public\Loomy\<hash>\userData\auth-session.json"></textarea>
             <button class="xs primary" id="btnLoomyImport">导入</button>
             <span class="note" id="loomyImportNote"></span>
           </div>
@@ -1105,16 +1142,9 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
           <tbody id="cosyBody-loomy"></tbody>
         </table>
         </div>
-      </div>
-    </section>
+        </div>
 
-    <!-- Comate 渠道（百度 Comate license key 导入制） -->
-    <section class="view" id="view-comate" hidden>
-      <div class="box" id="comateDisabled" hidden>
-        <header><h3>渠道未启用</h3></header>
-        <div class="pad"><div class="empty"><div class="big">Comate 渠道未启用或未装配</div>在 config.json 的 comate 段启用（缺省已启用）并重启进程后，这里可管理 Comate 账号；渠道模型以 comate: 前缀暴露。</div></div>
-      </div>
-      <div class="box" id="cosyBox-comate" hidden>
+        <div class="box" id="cosyBox-comate" hidden>
         <header>
           <h3>Comate <span class="hint">百度 Comate：粘贴 license key 即导入（UUID 形态，长期有效；百度账号名/设备指纹可选填于凭证 JSON）；模型以 comate: 前缀暴露；无签到/积分概念，探活即 key 校验</span></h3>
           <span class="grow"></span>
@@ -1125,7 +1155,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
         <div class="pad" id="comateImportPad" hidden>
           <div class="mg-row">
             <span class="mg-label">导入</span>
-            <input id="comateImportText" class="mg-input" style="flex:1" placeholder="粘贴 license key（如 07523be7-8390-402e-840c-adfbbd1a8ed7），或 {"key":"...","user":"...","nick":"...","device":"..."} JSON">
+            <input id="comateImportText" class="mg-input" style="flex:1" placeholder="粘贴 license key（如 07523be7-8390-402e-840c-adfbbd1a8ed7），或 {&quot;key&quot;:&quot;...&quot;,&quot;user&quot;:&quot;...&quot;,&quot;nick&quot;:&quot;...&quot;,&quot;device&quot;:&quot;...&quot;} JSON">
             <button class="xs primary" id="btnComateImport">导入</button>
             <span class="note" id="comateImportNote"></span>
           </div>
@@ -1135,6 +1165,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
           <thead><tr><th class="mark" aria-hidden="true"></th><th>账号</th><th>状态</th><th>导入时间</th><th class="c-acts"></th></tr></thead>
           <tbody id="cosyBody-comate"></tbody>
         </table>
+        </div>
         </div>
       </div>
     </section>

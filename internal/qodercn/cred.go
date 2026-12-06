@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -28,6 +29,10 @@ type Cred struct {
 	DT          string
 	DRT         string
 	DTExpiresAt int64
+
+	// authDir 凭证目录（不落盘）：LoadFile/导入/登录时注入，供 refresh 轮换
+	// refresh token 后立即落盘——旧 RT 轮换即作废，不落盘则重启后账号判死。
+	authDir string
 
 	mu sync.Mutex
 }
@@ -132,7 +137,32 @@ func LoadFile(path string) (*Cred, error) {
 	if err != nil {
 		return nil, err
 	}
-	return ParseCred(raw, path)
+	c, err := ParseCred(raw, path)
+	if err != nil {
+		return nil, err
+	}
+	c.attachAuthDir(filepath.Dir(path))
+	return c, nil
+}
+
+// attachAuthDir 注入凭证目录（refresh 轮换后据此落盘）。
+func (c *Cred) attachAuthDir(dir string) {
+	c.mu.Lock()
+	c.authDir = dir
+	c.mu.Unlock()
+}
+
+// persistRotated 轮换后落盘（调用方须持有 c.mu）。
+func (c *Cred) persistRotated() {
+	dir := c.authDir
+	if dir == "" {
+		return
+	}
+	if err := c.Save(dir); err != nil {
+		log.Printf("[qodercn] %s: 续期后落盘失败（refresh token 已轮换，重启将失效）: %v", c.UID, err)
+		return
+	}
+	log.Printf("[qodercn] %s: 设备凭证已续期并落盘", c.UID)
 }
 
 // LoadDir 扫描目录下 qodercn*.json 与**历史命名** qoderwork*.json（渠道 2026-11-01
@@ -262,5 +292,6 @@ func (c *Cred) refreshLocked(base string) error {
 	if c.DTExpiresAt == 0 {
 		c.DTExpiresAt = now.Add(30 * 24 * time.Hour).Unix() // dt 观测寿命 30d
 	}
+	c.persistRotated() // 轮换后的 DRT 必须立即落盘，否则重启即失效
 	return nil
 }

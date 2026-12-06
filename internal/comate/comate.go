@@ -427,7 +427,18 @@ type ChatOpts struct {
 	// User / Device 画像字段（来自 Cred；空走内置兜底值）。
 	User   string
 	Device string
+	// SuppressTools 禁止上游主动调工具（客户端未声明 tools 或 tool_choice=none）。
+	// 上游 agent 面对「读文件」类提问会自行发起 Glob/Grep 并停下等待工具结果，
+	// 而纯对话客户端没有工具执行能力，会表现为「空回复 + 直接结束」。
+	// 实测 systemReminder 注入可稳定抑制（useWorkflow=true 下同样有效）。
+	SuppressTools bool
 }
+
+// noToolsReminder 抑制上游主动调工具的系统提示（实测有效，且不影响正常作答）。
+const noToolsReminder = "You have no access to the local workspace or any tools. " +
+	"Answer directly from the conversation context only; do not call Glob, Grep, Read, " +
+	"Bash or any other tool. If the answer requires file contents, say what is missing."
+
 
 // ChatStream 完成一次对话三连（conversation → task → execute），返回原始 SSE 流
 // （调用方 Close）。失败返回 *ErrAuthInvalid / *ErrRateLimit / 普通 error。
@@ -455,6 +466,10 @@ func (c *Client) execute(ctx context.Context, key string, taskID, convID int64, 
 	device := strings.TrimSpace(opts.Device)
 	if device == "" {
 		device = defaultUploadDevice
+	}
+	reminder := ""
+	if opts.SuppressTools {
+		reminder = noToolsReminder
 	}
 	body, err := json.Marshal(map[string]any{
 		"username":       key,
@@ -501,7 +516,7 @@ func (c *Client) execute(ctx context.Context, key string, taskID, convID int64, 
 		"agentVersion":        12,
 		"isFirstQuery":        true,
 		"enableMemory":        false,
-		"systemReminder":      "",
+		"systemReminder":      reminder,
 		"extendUserQueryInfo": map[string]any{"commands": []any{}, "skills": []any{}, "subagents": []any{}, "rules": []any{}},
 		"extend":              map[string]any{"isMultiWorkspace": false, "useWorkflow": true},
 		"sendMode":            "normal",

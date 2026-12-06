@@ -9,6 +9,7 @@ package comate
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -208,10 +210,26 @@ func (g *Gateway) resolveModel(model string) string {
 // messages → query 摊平
 // ---------------------------------------------------------------------------
 
+// toolChoiceNone tool_choice 是否显式要求不调工具（"none" 或 {"type":"none"}）。
+func toolChoiceNone(v any) bool {
+	switch t := v.(type) {
+	case string:
+		return strings.EqualFold(strings.TrimSpace(t), "none")
+	case map[string]any:
+		s, _ := t["type"].(string)
+		return strings.EqualFold(strings.TrimSpace(s), "none")
+	}
+	return false
+}
+
 // messagesToQuery 把 OpenAI messages 序列化为 execute 的单条 query：system 消息
 // 置于最前（原样），其余按出现顺序 "user:"/"assistant:" 前缀逐条换行拼接，最后
 // 一条 user 消息不加前缀原样放末尾（Comate execute 只收一段纯文本 query，
 // 无结构化多轮形态）。
+//
+// 工具轮次也摊平成文本：assistant 的 tool_calls 渲染成「调用 <name>(<args>)」，
+// tool 消息渲染成「<name> 返回: <content>」。上游每次请求都是全新会话（网关不
+// 维护 conversation 状态），工具结果只能靠 query 文本回灌，模型才能续着推理。
 func messagesToQuery(messages []map[string]any) string {
 	var sys []string
 	type turn struct{ role, text string }
@@ -219,6 +237,23 @@ func messagesToQuery(messages []map[string]any) string {
 	for _, m := range messages {
 		role, _ := m["role"].(string)
 		text := contentText(m["content"])
+		if strings.EqualFold(role, "tool") {
+			name, _ := m["name"].(string)
+			if text == "" {
+				continue
+			}
+			if name == "" {
+				name = "tool"
+			}
+			turns = append(turns, turn{"tool", name + " 返回: " + text})
+			continue
+		}
+		if calls := toolCallsText(m["tool_calls"]); calls != "" {
+			if text != "" {
+				text += "\n"
+			}
+			text += calls
+		}
 		if text == "" {
 			continue
 		}
@@ -255,6 +290,32 @@ func messagesToQuery(messages []map[string]any) string {
 		sb.WriteString("\n")
 	}
 	return strings.TrimSpace(sb.String())
+}
+
+// toolCallsText 把 assistant.tool_calls 渲染成一行行「调用 name(args)」。
+func toolCallsText(raw any) string {
+	list, ok := raw.([]any)
+	if !ok || len(list) == 0 {
+		return ""
+	}
+	var parts []string
+	for _, c := range list {
+		cm, ok := c.(map[string]any)
+		if !ok {
+			continue
+		}
+		fn, _ := cm["function"].(map[string]any)
+		if fn == nil {
+			continue
+		}
+		name, _ := fn["name"].(string)
+		args, _ := fn["arguments"].(string)
+		if strings.TrimSpace(args) == "" {
+			args = "{}"
+		}
+		parts = append(parts, "调用 "+name+"("+args+")")
+	}
+	return strings.Join(parts, "\n")
 }
 
 // contentText 从 OpenAI content（string 或 blocks 数组）提取纯文本。
@@ -300,9 +361,11 @@ func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request, bareMo
 		return
 	}
 	var req struct {
-		Model    string           `json:"model"`
-		Stream   bool             `json:"stream"`
-		Messages []map[string]any `json:"messages"`
+		Model      string           `json:"model"`
+		Stream     bool             `json:"stream"`
+		Messages   []map[string]any `json:"messages"`
+		Tools      []any            `json:"tools"`
+		ToolChoice any              `json:"tool_choice"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "parse body: "+err.Error())
@@ -353,6 +416,10 @@ func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request, bareMo
 			ModelKey: modelKey,
 			User:     cr.User,
 			Device:   cr.Device,
+			// 客户端没声明 tools（或 tool_choice=none）时抑制上游自作主张的工具调用：
+			// 这类客户端没有工具执行能力，上游调完工具会停下等待结果，表现为
+			// 「一次调用不报错就结束」。
+			SuppressTools: len(req.Tools) == 0 || toolChoiceNone(req.ToolChoice),
 		})
 		if err != nil {
 			lastErr = err
@@ -440,15 +507,40 @@ func (g *Gateway) streamOpenAI(w http.ResponseWriter, rc io.ReadCloser, first *s
 		w.Write([]byte("data: " + string(raw) + "\n\n"))
 		flush()
 	}
+	// emitTools 一次性写出累积完成的工具调用（OpenAI 流式约定：首个 delta 带
+	// id/type/name + 完整 arguments，finish_reason 由收口帧给 tool_calls）。
+	// 上游工具参数是字段级分片且时序不定，逐片转写会产出非法 JSON 片段，
+	// 故收口时整块下发（客户端按 OpenAI 语义同样能正确解析）。
+	emitTools := func(calls []any) {
+		chunk := map[string]any{
+			"id":      chunkID,
+			"object":  "chat.completion.chunk",
+			"created": created,
+			"model":   origModel,
+			"choices": []map[string]any{{
+				"index": 0,
+				"delta": map[string]any{"role": "assistant", "tool_calls": calls},
+			}},
+		}
+		raw, _ := json.Marshal(chunk)
+		w.Write([]byte("data: " + string(raw) + "\n\n"))
+		flush()
+	}
+	var tools toolCallSet
+	feed := func(ev *streamEvent) {
+		for _, tu := range ev.ToolUse {
+			tools.add(tu)
+		}
+	}
 
 	// 首帧（已解析）作为第一个 OpenAI chunk 写出——上游帧格式是 Comate 私有形态，
 	// 必须翻译而非原样回写。
+	feed(first)
 	if first.Delta != "" || first.Reasoning != "" {
 		emit(first.Delta, first.Reasoning, nil)
 	}
 	if first.End {
-		w.Write([]byte("data: [DONE]\n\n"))
-		flush()
+		writeStreamTail(w, &tools, emitTools, emit)
 		return
 	}
 	br := rest.(*bufio.Reader)
@@ -482,6 +574,7 @@ func (g *Gateway) streamOpenAI(w http.ResponseWriter, rc io.ReadCloser, first *s
 			flush()
 			return
 		}
+		feed(&ev)
 		if ev.Delta != "" || ev.Reasoning != "" {
 			emit(ev.Delta, ev.Reasoning, nil)
 		}
@@ -489,15 +582,30 @@ func (g *Gateway) streamOpenAI(w http.ResponseWriter, rc io.ReadCloser, first *s
 			break
 		}
 	}
-	emit("", "", "stop")
+	writeStreamTail(w, &tools, emitTools, emit)
+}
+
+// writeStreamTail 流收口：有工具调用时先整块下发 tool_calls 再以
+// finish_reason=tool_calls 收尾，否则按普通文本 stop 收尾。
+func writeStreamTail(w http.ResponseWriter, tools *toolCallSet, emitTools func([]any), emit func(string, string, any)) {
+	calls := tools.list()
+	if len(calls) > 0 {
+		emitTools(calls)
+		emit("", "", "tool_calls")
+	} else {
+		emit("", "", "stop")
+	}
 	w.Write([]byte("data: [DONE]\n\n"))
-	flush()
+	if fl, ok := w.(http.Flusher); ok {
+		fl.Flush()
+	}
 }
 
 // aggregateJSON 非流式路径：聚合全部 delta/reasoningDelta 返回标准 chat.completion
 // JSON。返回错误 = 流内业务异常（调用方换号重试；响应未写出）。
 func (g *Gateway) aggregateJSON(w http.ResponseWriter, rc io.ReadCloser, origModel string) error {
 	var content, reasoning strings.Builder
+	var tools toolCallSet
 	br := bufio.NewReaderSize(rc, 32<<10)
 	for {
 		line, err := br.ReadString('\n')
@@ -511,6 +619,9 @@ func (g *Gateway) aggregateJSON(w http.ResponseWriter, rc io.ReadCloser, origMod
 		if ev.Exception != "" {
 			return classifyStreamError(ev.Exception)
 		}
+		for _, tu := range ev.ToolUse {
+			tools.add(tu)
+		}
 		content.WriteString(ev.Delta)
 		reasoning.WriteString(ev.Reasoning)
 		if ev.End {
@@ -521,6 +632,17 @@ func (g *Gateway) aggregateJSON(w http.ResponseWriter, rc io.ReadCloser, origMod
 	if reasoning.Len() > 0 {
 		msg["reasoning_content"] = reasoning.String()
 	}
+	finish := "stop"
+	if calls := tools.list(); len(calls) > 0 {
+		// OpenAI 约定：带 tool_calls 时 content 可为空串，finish_reason=tool_calls。
+		for _, c := range calls {
+			if m, ok := c.(map[string]any); ok {
+				delete(m, "index") // 非流式 message.tool_calls 不含 index
+			}
+		}
+		msg["tool_calls"] = calls
+		finish = "tool_calls"
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id":      "chatcmpl-comate-" + randToken(),
 		"object":  "chat.completion",
@@ -529,7 +651,7 @@ func (g *Gateway) aggregateJSON(w http.ResponseWriter, rc io.ReadCloser, origMod
 		"choices": []map[string]any{{
 			"index":         0,
 			"message":       msg,
-			"finish_reason": "stop",
+			"finish_reason": finish,
 		}},
 	})
 	return nil
@@ -560,18 +682,177 @@ type streamEvent struct {
 	Reasoning string
 	End       bool
 	Exception string
+	// ToolType 工具调用帧类型（FUNCTION_CALL_START / _PARAMS_APPEND / _END）。
+	// 上游 GLM-5.4 等模型在 agent 场景下只产工具帧、正文 delta 恒空，若丢弃
+	// 客户端会收到「空内容 + stop」而误以为对话结束（一次就停）。
+	ToolType string
+	// ToolUse 工具调用列表（input 为字段级增量分片，累积见 toolAccumulator）。
+	ToolUse []toolUseEvent
 }
 
+// toolUseEvent 上游 content.detail.toolUse[] 元素。
+type toolUseEvent struct {
+	ID    string          `json:"id"`
+	Name  string          `json:"name"`
+	Type  string          `json:"type"`
+	Input json.RawMessage `json:"input"`
+}
+
+// toolAccumulator 把上游逐帧的工具参数分片拼成一份完整 arguments。
+//
+// 实测（2026-11-24，GLM-5.4 agent 场景）：input 是**字段级增量分片**而非快照——
+// FUNCTION_CALL_START 给 {}，随后每帧只带「本帧新增的字段片段」，如
+// {"pattern":"ze"} / {"pattern":"bra"} / {"pattern":"_lookup"} 依次拼成
+// zebra_lookup；空 {} 帧是心跳。故按 key 拼接字符串、按出现顺序保留字段，
+// 最终序列化成 JSON 作为 OpenAI function.arguments。
+type toolAccumulator struct {
+	order  []string
+	id     string
+	name   string
+	fields map[string]string
+	// raw 非字符串参数的原始 JSON（数字/布尔/嵌套对象整块给，不参与分片拼接）。
+	raw map[string]string
+}
+
+func (a *toolAccumulator) add(ev toolUseEvent) {
+	if a.id == "" {
+		a.id = ev.ID
+	}
+	if a.name == "" {
+		a.name = ev.Name
+	}
+	if len(ev.Input) == 0 {
+		return
+	}
+	var m map[string]json.RawMessage
+	if json.Unmarshal(ev.Input, &m) != nil {
+		return
+	}
+	if a.fields == nil {
+		a.fields = map[string]string{}
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		var s string
+		if json.Unmarshal(m[k], &s) == nil {
+			if _, seen := a.fields[k]; !seen {
+				a.order = append(a.order, k)
+			}
+			a.fields[k] += s
+			continue
+		}
+		// 非字符串值（数字/布尔/嵌套对象）：上游整块给，只记首次，避免重复。
+		if a.raw == nil {
+			a.raw = map[string]string{}
+		}
+		if _, seen := a.raw[k]; !seen {
+			a.raw[k] = string(m[k])
+			if _, str := a.fields[k]; !str {
+				a.order = append(a.order, k)
+			}
+		}
+	}
+}
+
+// arguments 返回 OpenAI tool_call.function.arguments（JSON 文本）。
+func (a *toolAccumulator) arguments() string {
+	if len(a.order) == 0 {
+		return "{}"
+	}
+	var buf bytes.Buffer
+	buf.WriteByte('{')
+	for i, k := range a.order {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		kb, _ := json.Marshal(k)
+		buf.Write(kb)
+		buf.WriteByte(':')
+		if v, ok := a.raw[k]; ok {
+			buf.WriteString(v)
+			continue
+		}
+		vb, _ := json.Marshal(a.fields[k])
+		buf.Write(vb)
+	}
+	buf.WriteByte('}')
+	return buf.String()
+}
+
+// toolCalls OpenAI 形态的 tool_calls 数组元素。
+func (a *toolAccumulator) toolCall(index int) map[string]any {
+	return map[string]any{
+		"index": index,
+		"id":    a.id,
+		"type":  "function",
+		"function": map[string]any{
+			"name":      a.name,
+			"arguments": a.arguments(),
+		},
+	}
+}
+
+// toolCallSet 一次对话内的全部工具调用（按出现顺序）。
+type toolCallSet struct {
+	order []string
+	byID  map[string]*toolAccumulator
+}
+
+func (s *toolCallSet) add(ev toolUseEvent) {
+	key := ev.ID
+	if key == "" {
+		key = ev.Name
+	}
+	if key == "" {
+		return
+	}
+	if s.byID == nil {
+		s.byID = map[string]*toolAccumulator{}
+	}
+	a := s.byID[key]
+	if a == nil {
+		a = &toolAccumulator{}
+		s.byID[key] = a
+		s.order = append(s.order, key)
+	}
+	a.add(ev)
+}
+
+// list 返回非空工具调用（OpenAI tool_calls 数组）。
+func (s *toolCallSet) list() []any {
+	if s == nil || len(s.order) == 0 {
+		return nil
+	}
+	out := make([]any, 0, len(s.order))
+	for _, k := range s.order {
+		a := s.byID[k]
+		if a == nil || a.name == "" {
+			continue
+		}
+		out = append(out, a.toolCall(len(out)))
+	}
+	return out
+}
+
+// empty 是否没有可用的工具调用。
+func (s *toolCallSet) empty() bool { return s == nil || len(s.order) == 0 }
+
 // comateFrame 上游 SSE data 帧（正文增量在 content.detail.delta，思维链在
-// content.detail.reasoningDelta，结束 content.detail.end=true 或 EXCEPTION 帧）。
+// content.detail.reasoningDelta，结束 content.detail.end=true 或 EXCEPTION 帧，
+// 工具调用在 content.detail.toolUse）。
 type comateFrame struct {
 	Content *struct {
 		Type   string `json:"type"`
 		Detail *struct {
-			Delta          string `json:"delta"`
-			ReasoningDelta string `json:"reasoningDelta"`
-			End            bool   `json:"end"`
-			ExceptionMsg   string `json:"exceptionMsg"`
+			Delta          string         `json:"delta"`
+			ReasoningDelta string         `json:"reasoningDelta"`
+			End            bool           `json:"end"`
+			ExceptionMsg   string         `json:"exceptionMsg"`
+			ToolUse        []toolUseEvent `json:"toolUse"`
 		} `json:"detail"`
 		End bool `json:"end"`
 	} `json:"content"`
@@ -579,7 +860,7 @@ type comateFrame struct {
 }
 
 // parseComateSSELine 解析一行 SSE；返回 (事件, 是否有意义帧)。心跳注释行、
-// 非 data 行与空 delta 帧（无增量无结束）不算有意义。
+// 非 data 行与空 delta 帧（无增量无结束无工具）不算有意义。
 func parseComateSSELine(line string) (streamEvent, bool) {
 	t := strings.TrimSpace(line)
 	if !strings.HasPrefix(t, "data:") {
@@ -599,12 +880,16 @@ func parseComateSSELine(line string) (streamEvent, bool) {
 		ev.Reasoning = d.ReasoningDelta
 		ev.End = d.End
 		ev.Exception = d.ExceptionMsg
+		ev.ToolUse = d.ToolUse
 	}
 	ev.End = ev.End || f.Content.End
 	if f.Content.Type == "EXCEPTION" && ev.Exception == "" {
 		ev.Exception = f.Content.Type
 	}
-	meaningful := ev.Delta != "" || ev.Reasoning != "" || ev.End || ev.Exception != ""
+	if strings.HasPrefix(f.Content.Type, "FUNCTION_CALL_") && len(ev.ToolUse) > 0 {
+		ev.ToolType = f.Content.Type
+	}
+	meaningful := ev.Delta != "" || ev.Reasoning != "" || ev.End || ev.Exception != "" || ev.ToolType != ""
 	return ev, meaningful
 }
 

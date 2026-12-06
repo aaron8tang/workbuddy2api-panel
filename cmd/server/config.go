@@ -453,6 +453,30 @@ type Config struct {
 		UserAgent string `json:"user_agent"`
 	} `json:"autoclaw"`
 
+	// AiWork 渠道段：aiwork-api.dtagi.cn OpenAI 兼容数据面（Bearer sk，无签名）
+	// + aiwork.dtagi.cn 控制面（access/refresh token 换 sk、额度、签到）。
+	// 模型以 "aiwork:" 前缀暴露。
+	AiWork struct {
+		// Enabled 渠道总开关，缺省 true。无账号时天然不服务，显式 false 是逃生门。
+		Enabled bool `json:"enabled"`
+		// AuthDir 凭证目录（aiwork-*.json）；空 = 跟随顶层 auth_dir。
+		AuthDir string `json:"auth_dir"`
+		// StateFile 运行态文件（冷却/禁用/额度）；空 = 纯内存模式。
+		StateFile string `json:"state_file"`
+		// MaxRotate 单请求最多换号次数；0 = 3。
+		MaxRotate int `json:"max_rotate"`
+		// SoftCooldown 429 限流软冷却；空 = "2m"。
+		SoftCooldown string `json:"soft_cooldown"`
+		// ErrThreshold 连续错误熔断阈值；0 = 3。
+		ErrThreshold int `json:"err_threshold"`
+		// ErrCooldown 错误熔断冷却；空 = "5m"。
+		ErrCooldown string `json:"err_cooldown"`
+		// DefaultModel model 缺省/"auto" 时的默认模型；空 = "automodel"。
+		DefaultModel string `json:"default_model"`
+		// UserAgent 出站 UA 覆盖；空 = 不设 UA 头（Go http 默认）。
+		UserAgent string `json:"user_agent"`
+	} `json:"aiwork"`
+
 	// 解析后
 	SoftRateDur            time.Duration `json:"-"`
 	SoftRateMaxDur         time.Duration `json:"-"`
@@ -485,6 +509,8 @@ type Config struct {
 		AutoClawSoft  time.Duration `json:"-"`
 		AutoClawErr   time.Duration `json:"-"`
 		DoubaoErr     time.Duration `json:"-"`
+		AiWorkSoft    time.Duration `json:"-"`
+		AiWorkErr     time.Duration `json:"-"`
 	} `json:"-"`
 }
 
@@ -634,6 +660,9 @@ func Default() *Config {
 	c.Doubao.Enabled = true
 	// AutoClaw 缺省：开关默认开（无账号即天然不服务）。
 	c.AutoClaw.Enabled = true
+	// AiWork 缺省：开关默认开（无账号即天然不服务）。
+	c.AiWork.Enabled = true
+	c.AiWork.DefaultModel = "automodel"
 	return c
 }
 
@@ -1044,6 +1073,20 @@ func (c *Config) normalizeHW() error {
 			return fmt.Errorf("doubao.err_cooldown: %q 不是合法正时长", v)
 		}
 		c.HWDurs.DoubaoErr = dur
+	}
+	if v := strings.TrimSpace(c.AiWork.SoftCooldown); v != "" {
+		dur, err := time.ParseDuration(v)
+		if err != nil || dur <= 0 {
+			return fmt.Errorf("aiwork.soft_cooldown: %q 不是合法正时长", v)
+		}
+		c.HWDurs.AiWorkSoft = dur
+	}
+	if v := strings.TrimSpace(c.AiWork.ErrCooldown); v != "" {
+		dur, err := time.ParseDuration(v)
+		if err != nil || dur <= 0 {
+			return fmt.Errorf("aiwork.err_cooldown: %q 不是合法正时长", v)
+		}
+		c.HWDurs.AiWorkErr = dur
 	}
 	return nil
 }

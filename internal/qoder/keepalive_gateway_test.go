@@ -3,6 +3,7 @@ package qoder
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -15,25 +16,31 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/stagger"
 )
 
-const keepaliveSSE = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n" +
-	"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n" +
+// nestedFrame 构造 agent 面的一帧嵌套 SSE：外层 envelope 的 body 是内层
+// OpenAI chunk 的 JSON 字符串。
+func nestedFrame(chunk string) string {
+	raw, _ := json.Marshal(map[string]any{"body": chunk})
+	return "data: " + string(raw) + "\n\n"
+}
+
+var keepaliveSSE = nestedFrame(`{"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}`) +
+	nestedFrame(`{"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}`) +
 	"data: [DONE]\n\n"
 
-const keepaliveInvalidModelSSE = "event: error\n" +
-	"data: {\"code\":\"invalid_model_error\",\"message\":\"Unsupported model\",\"type\":\"invalid_model_error\"}\n\n"
+var keepaliveInvalidModelSSE = nestedFrame(`{"code":"invalid_model_error","message":"Unsupported model"}`)
 
 // newKeepaliveTestGateway 构造一个完全指向 httptest 的网关（不触碰真实上游）。
 // UmidPath 指向空目录，避免 riskIdentity 去执行宿主机真实的 runtime-info.exe。
 func newKeepaliveTestGateway(t *testing.T, srv *httptest.Server, uid string) *Gateway {
 	t.Helper()
 	dir := t.TempDir()
-	cr := &Cred{UID: uid, Name: "keepalive-test", DT: "dt-test"}
+	cr := &Cred{UID: uid, Name: "keepalive-test", DT: "dt-test", MachineID: "machine-test"}
 	p := cosy.NewPool(filepath.Join(dir, "pool_state.json"))
 	p.SyncToDir([]*cosy.Account{cosy.NewAccount(uid, "keepalive-test", cr.fingerprint(), cr)})
 	return &Gateway{
 		cfg: Config{
 			Pool:               p,
-			Upstream:           &Client{HTTP: srv.Client(), CLIBase: srv.URL, OpenAPI: srv.URL, UserAgent: "test"},
+			Upstream:           &Client{HTTP: srv.Client(), Base: srv.URL, OpenAPI: srv.URL, UserAgent: "test"},
 			UmidPath:           dir,
 			KeepaliveStateFile: filepath.Join(dir, "qoder_keepalive.json"),
 		},
@@ -46,34 +53,44 @@ func keepaliveTestServer(t *testing.T, chat func(model string, w http.ResponseWr
 	var chatCalls atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/model/v1/chat/completions":
+		case "/algo/api/v2/service/pro/sse/agent_chat_generation":
 			chatCalls.Add(1)
-			var body struct {
-				Model     string           `json:"model"`
-				Messages  []map[string]any `json:"messages"`
-				Stream    bool             `json:"stream"`
-				MaxTokens int              `json:"max_tokens"`
-			}
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-				t.Errorf("decode chat body: %v", err)
-			}
 			if r.Method != http.MethodPost {
 				t.Errorf("method = %s, want POST", r.Method)
 			}
-			if r.Header.Get("Authorization") != "Bearer dt-test" {
-				t.Errorf("Authorization = %q", r.Header.Get("Authorization"))
+			encoded, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Errorf("read chat body: %v", err)
 			}
-			if r.Header.Get("X-Request-ID") == "" || r.Header.Get("X-Session-ID") == "" {
-				t.Error("missing X-Request-ID / X-Session-ID")
+			decoded, derr := cosy.DecodeBody(encoded)
+			if derr != nil {
+				t.Fatalf("decode chat body: %v", derr)
 			}
-			if !body.Stream || body.MaxTokens != 1 || len(body.Messages) != 1 {
-				t.Errorf("probe shape: stream=%v max_tokens=%d messages=%d", body.Stream, body.MaxTokens, len(body.Messages))
+			var body struct {
+				Stream      bool             `json:"stream"`
+				Messages    []map[string]any `json:"messages"`
+				ModelConfig struct {
+					Key string `json:"key"`
+				} `json:"model_config"`
+				Parameters struct {
+					MaxTokens int `json:"max_tokens"`
+				} `json:"parameters"`
+			}
+			if err := json.Unmarshal(decoded, &body); err != nil {
+				t.Errorf("decode chat body json: %v", err)
+			}
+			// 模型 key 经 X-Model-Key 透传（agent 面按该头路由）
+			if key := r.Header.Get("X-Model-Key"); key == "" || key != body.ModelConfig.Key {
+				t.Errorf("X-Model-Key = %q, model_config.key = %q", key, body.ModelConfig.Key)
+			}
+			if !body.Stream || len(body.Messages) != 1 {
+				t.Errorf("probe shape: stream=%v messages=%d", body.Stream, len(body.Messages))
 			}
 			if len(body.Messages) == 1 && body.Messages[0]["content"] != "hi" {
 				t.Errorf("probe content = %v", body.Messages[0]["content"])
 			}
 			w.Header().Set("Content-Type", "text/event-stream")
-			chat(body.Model, w)
+			chat(body.ModelConfig.Key, w)
 		case "/sash/api/v1/ai-conversations/seat-activity":
 			if r.Header.Get("Cosy-ClientType") != sashClientType {
 				t.Errorf("seat-activity Cosy-ClientType = %q, want %q", r.Header.Get("Cosy-ClientType"), sashClientType)
@@ -87,6 +104,16 @@ func keepaliveTestServer(t *testing.T, chat func(model string, w http.ResponseWr
 	return srv, &chatCalls
 }
 
+// keepaliveAcct 取池内账号（keepaliveChat 需要指纹所在的 cosy.Account）。
+func keepaliveAcct(t *testing.T, g *Gateway, uid string) *cosy.Account {
+	t.Helper()
+	acct := g.cfg.Pool.Get(uid)
+	if acct == nil {
+		t.Fatalf("account %s not in pool", uid)
+	}
+	return acct
+}
+
 // TestKeepaliveChatMinimalConversation 断言保活发的是一次完整真实对话，
 // 且读完整 SSE 流到 [DONE] 才算成功。
 func TestKeepaliveChatMinimalConversation(t *testing.T) {
@@ -95,7 +122,7 @@ func TestKeepaliveChatMinimalConversation(t *testing.T) {
 	})
 	g := newKeepaliveTestGateway(t, srv, "uid-keepalive-1")
 	cr := &Cred{UID: "uid-keepalive-1", DT: "dt-test"}
-	model, err := g.keepaliveChat(cr)
+	model, err := g.keepaliveChat(keepaliveAcct(t, g, "uid-keepalive-1"), cr)
 	if err != nil {
 		t.Fatalf("keepaliveChat: %v", err)
 	}
@@ -123,7 +150,7 @@ func TestKeepaliveChatFallsBackWhenModelRejected(t *testing.T) {
 		fmt.Fprint(w, keepaliveSSE)
 	})
 	g := newKeepaliveTestGateway(t, srv, "uid-keepalive-2")
-	model, err := g.keepaliveChat(&Cred{UID: "uid-keepalive-2", DT: "dt-test"})
+	model, err := g.keepaliveChat(keepaliveAcct(t, g, "uid-keepalive-2"), &Cred{UID: "uid-keepalive-2", DT: "dt-test"})
 	if err != nil {
 		t.Fatalf("keepaliveChat: %v", err)
 	}
@@ -146,7 +173,7 @@ func TestKeepaliveChatFailsWhenAllModelsRejected(t *testing.T) {
 		fmt.Fprint(w, keepaliveInvalidModelSSE)
 	})
 	g := newKeepaliveTestGateway(t, srv, "uid-keepalive-3")
-	_, err := g.keepaliveChat(&Cred{UID: "uid-keepalive-3", DT: "dt-test"})
+	_, err := g.keepaliveChat(keepaliveAcct(t, g, "uid-keepalive-3"), &Cred{UID: "uid-keepalive-3", DT: "dt-test"})
 	if err == nil {
 		t.Fatal("want error when every model candidate is rejected")
 	}
@@ -226,14 +253,14 @@ func TestKeepaliveAllSerializesAllAccounts(t *testing.T) {
 	uids := []string{"uid-ka-a", "uid-ka-b", "uid-ka-c"}
 	accts := make([]*cosy.Account, 0, len(uids))
 	for _, uid := range uids {
-		cr := &Cred{UID: uid, Name: uid, DT: "dt-test"}
+		cr := &Cred{UID: uid, Name: uid, DT: "dt-test", MachineID: "machine-" + uid}
 		accts = append(accts, cosy.NewAccount(uid, uid, cr.fingerprint(), cr))
 	}
 	p := cosy.NewPool(filepath.Join(dir, "pool_state.json"))
 	p.SyncToDir(accts)
 	g := &Gateway{
 		cfg: Config{
-			Pool: p, Upstream: &Client{HTTP: srv.Client(), CLIBase: srv.URL, OpenAPI: srv.URL, UserAgent: "test"},
+			Pool: p, Upstream: &Client{HTTP: srv.Client(), Base: srv.URL, OpenAPI: srv.URL, UserAgent: "test"},
 			UmidPath: dir, KeepaliveStateFile: filepath.Join(dir, "keepalive.json"),
 		},
 		keepaliveStates: map[string]keepaliveDayState{},
@@ -282,9 +309,9 @@ func TestKeepaliveActivityHandlerIsReadOnly(t *testing.T) {
 	var env struct {
 		Today    string `json:"today"`
 		Accounts []struct {
-			UID           string `json:"uid"`
-			KeepaliveToday bool  `json:"keepalive_today"`
-			ActiveDays    int    `json:"active_days"`
+			UID            string `json:"uid"`
+			KeepaliveToday bool   `json:"keepalive_today"`
+			ActiveDays     int    `json:"active_days"`
 		} `json:"accounts"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {

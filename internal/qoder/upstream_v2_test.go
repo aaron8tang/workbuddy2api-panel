@@ -1,22 +1,16 @@
 // upstream_v2_test.go 2026-11-04 Qoder 国际版补齐能力的回归：
 //   - 余额解析（真实 /sash/api/v2/me/usage 样本）
-//   - CLI 模型面（/model/v1/chat/completions）成功 / HTTP≥400 / 200 内错误帧 / 非 JSON
 //   - sash campaigns 签到幂等（可领 → 已领、409 ALREADY_CLAIMED、空活动、401 可读）
 package qoder
 
 import (
-	"context"
-	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/linguo2625469/workbuddy2api-panel/internal/cosy"
 )
 
 // realUsageSample 本机 0.5.3 客户端实测响应（personal_standard）。
@@ -99,161 +93,6 @@ func TestFetchBalanceFallsBackToLegacyPath(t *testing.T) {
 	}
 	if bal.Credit != 586 {
 		t.Errorf("credit=%v", bal.Credit)
-	}
-}
-
-func TestCLIModelKey(t *testing.T) {
-	cases := []struct {
-		key  string
-		name string
-		want string
-	}{
-		{"qmodel_latest", "Qwen3.7-Max", "qmodel"},
-		{"qfmodel", "Qwen3.8-Flash", "qmodel"},
-		{"dfmodel", "DeepSeek-V4-Flash", "dmodel"},
-		{"dmodel", "DeepSeek-V4-Pro", "dmodel"},
-		{"kmodel", "Kimi-K2.7-Code", "kmodel"},
-		{"mmodel", "MiniMax-M2.7", "mmodel"},
-		{"gm51model", "GLM-5.2", "gmodel"},
-		{"fast", "Fast", "fast"},
-		{"smodel", "Sonus", "smodel"},
-		{"cmodel", "Cantus", "cmodel"},
-		{"auto", "Auto", "auto"},
-	}
-	for _, c := range cases {
-		got, err := CLIModelKey(modelEntry{Key: c.key, DisplayName: c.name})
-		if err != nil || got != c.want {
-			t.Errorf("CLIModelKey(%q,%q)=%q,%v want %q", c.key, c.name, got, err, c.want)
-		}
-	}
-	if _, err := CLIModelKey(modelEntry{Key: "weird", DisplayName: "Unknown"}); !errors.Is(err, ErrInvalidModel) {
-		t.Errorf("unknown family must return ErrInvalidModel, got %v", err)
-	}
-}
-
-func newCLIClient(url string) *Client {
-	return &Client{HTTP: &http.Client{}, CLIBase: url, UserAgent: "test"}
-}
-
-func TestChatForwardCLIStreamSuccess(t *testing.T) {
-	var gotPath, gotAuth, gotModel string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath = r.URL.Path
-		gotAuth = r.Header.Get("Authorization")
-		body := strings.TrimSpace(`{"model":"qmodel","messages":[]}`)
-		gotModel = body
-		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprint(w, "data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"}}]}\n\n")
-		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"total_tokens\":3}}\n\n")
-		fmt.Fprint(w, "data: [DONE]\n\n")
-	}))
-	defer srv.Close()
-
-	c := newCLIClient(srv.URL)
-	rc, err := c.ChatForwardCLI(context.Background(), &Cred{UID: "u1", DT: "dt-1"},
-		ChatOptions{Messages: []map[string]any{{"role": "user", "content": "hi"}},
-			Model: modelEntry{Key: "qmodel_latest", DisplayName: "Qwen3.7-Max"}})
-	if err != nil {
-		t.Fatalf("ChatForwardCLI: %v", err)
-	}
-	defer rc.Close()
-	resp, err := AggregateCLI(rc, "Qwen3.7-Max")
-	if err != nil {
-		t.Fatalf("AggregateCLI: %v", err)
-	}
-	if gotPath != cliChatPath {
-		t.Errorf("path=%q", gotPath)
-	}
-	if gotAuth != "Bearer dt-1" {
-		t.Errorf("auth=%q", gotAuth)
-	}
-	_ = gotModel // 请求体仅校验可读，避免遗留在测试里
-	msg := resp["choices"].([]any)[0].(map[string]any)["message"].(map[string]any)
-	if msg["content"] != "hi" {
-		t.Errorf("content=%v", msg["content"])
-	}
-	if u, ok := resp["usage"].(map[string]any); !ok || u["total_tokens"] != float64(3) {
-		t.Errorf("usage=%v", resp["usage"])
-	}
-}
-
-func TestChatForwardCLIHTTPError(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusUnauthorized)
-		fmt.Fprint(w, `{"message":"TOKEN_EXPIRED"}`)
-	}))
-	defer srv.Close()
-
-	c := newCLIClient(srv.URL)
-	_, err := c.ChatForwardCLI(context.Background(), &Cred{UID: "u1", DT: "dt"},
-		ChatOptions{Model: modelEntry{Key: "qmodel"}, Messages: []map[string]any{{"role": "user", "content": "hi"}}})
-	var ce *cosy.Error
-	if !errors.As(err, &ce) || ce.Kind != cosy.ErrTokenExpired {
-		t.Fatalf("401 must map to TokenExpired, got %v", err)
-	}
-}
-
-func TestChatForwardCLIInStreamInvalidModel(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprint(w, "event: error\ndata: {\"error\":{\"code\":\"invalid_model_error\",\"message\":\"model not allowed\"}}\n\n")
-	}))
-	defer srv.Close()
-
-	c := newCLIClient(srv.URL)
-	_, err := c.ChatForwardCLI(context.Background(), &Cred{UID: "u1", DT: "dt"},
-		ChatOptions{Model: modelEntry{Key: "qmodel"}, Messages: []map[string]any{{"role": "user", "content": "hi"}}})
-	if !errors.Is(err, ErrInvalidModel) {
-		t.Fatalf("event:error invalid_model must be ErrInvalidModel, got %v", err)
-	}
-}
-
-func TestChatForwardCLINonJSON(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/plain")
-		fmt.Fprint(w, "gateway timeout")
-	}))
-	defer srv.Close()
-
-	c := newCLIClient(srv.URL)
-	_, err := c.ChatForwardCLI(context.Background(), &Cred{UID: "u1", DT: "dt"},
-		ChatOptions{Model: modelEntry{Key: "qmodel"}, Messages: []map[string]any{{"role": "user", "content": "hi"}}})
-	var ce *cosy.Error
-	if !errors.As(err, &ce) || ce.Kind != cosy.ErrClient {
-		t.Fatalf("non-JSON must be ErrClient, got %v", err)
-	}
-}
-
-// TestAggregateCLIHandlesHardWrappedFrame 上游对超长帧会硬换行，换行可能落在
-// JSON 字符串内部（实测 raw_usage 帧 "epheme\nral_5m_input_tokens"）。
-// walkSSE 必须把续行直接拼接还原成合法 JSON。
-func TestAggregateCLIHandlesHardWrappedFrame(t *testing.T) {
-	sse := "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"raw_us\nage\":{\"x\":1}}\n\n" +
-		"data: [DONE]\n\n"
-	resp, err := AggregateCLI(io.NopCloser(strings.NewReader(sse)), "m")
-	if err != nil {
-		t.Fatalf("aggregate: %v", err)
-	}
-	msg := resp["choices"].([]any)[0].(map[string]any)["message"].(map[string]any)
-	if msg["content"] != "ok" {
-		t.Errorf("content=%v", msg["content"])
-	}
-}
-
-func TestStreamCLINormalizesWrappedFrame(t *testing.T) {
-	sse := "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}],\"raw_us\nage\":{\"x\":1}}\n\n" + "data: [DONE]\n\n"
-	var out strings.Builder
-	if err := StreamCLI(&out, io.NopCloser(strings.NewReader(sse)), func() {}); err != nil {
-		t.Fatalf("stream: %v", err)
-	}
-	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	for _, l := range lines {
-		if strings.HasPrefix(l, "data:") && strings.Contains(l, "raw_us") && !strings.Contains(l, "raw_usage") {
-			t.Fatalf("frame left broken: %q", out.String())
-		}
-	}
-	if !strings.Contains(out.String(), "data: [DONE]") {
-		t.Errorf("DONE missing: %q", out.String())
 	}
 }
 

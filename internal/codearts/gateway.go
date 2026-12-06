@@ -61,6 +61,11 @@ type Gateway struct {
 	catalog        *Catalog
 	catalogErr     string
 	catalogFetched time.Time
+
+	// kaFail 保活续期失败退避：uid → 下次可重试时间。
+	// 死 RT（STS5.1806）每 5 分钟重打一次上游既无意义又加风控风险，退避 1 小时。
+	// 只在 KeepaliveAll 临界区内读写（checkin 闸门保证互斥），无需自带锁。
+	kaFail map[string]time.Time
 }
 
 // New 构建网关。
@@ -94,6 +99,7 @@ func New(cfg Config) *Gateway {
 		cfg: cfg, pool: cfg.Pool, upstream: cfg.Upstream, authDir: cfg.AuthDir,
 		reg: NewRegistry(), gate: &sessionGate{limit: 3, used: map[string]int{}},
 		logins: map[string]*LoginTransaction{},
+		kaFail: map[string]time.Time{},
 	}
 	g.rf.flights = map[string]*flight{}
 	g.ReloadAccounts()
@@ -792,6 +798,154 @@ func (g *Gateway) CheckinLogLines() []string {
 		}
 	}
 	return []string{fmt.Sprintf("完成 %d 账号：OK %d / 失败 %d", len(results), okN, failN)}
+}
+
+// ---------------------------------------------------------------------------
+// 凭证保活（独立高频巡检）
+// ---------------------------------------------------------------------------
+
+const (
+	// keepaliveEvery 保活巡检间隔。要小于「上游可能签发的 RT 最短寿命」——实测
+	// 最坏 13 分钟（aaron8tang），5 分钟一轮 + 触发抖动（0~5min）仍能在它死前
+	// 抢到一次续期。健康账号 RT 有 7~14 天，STS 24h，一天也就续一次。
+	keepaliveEvery = 5 * time.Minute
+	// refreshTokenLead refresh token 剩余寿命低于此值就提前轮换。
+	// 上游偶尔会签发寿命极短的 refresh token（实测 13 分钟），只靠「每日签到
+	// 顺带续期」必然漏掉——RT 在两次签到之间就死了，之后每次续期都撞
+	// STS5.1806 refresh code has expired（aaron8tang 实案）。
+	refreshTokenLead = 20 * time.Minute
+	// keepaliveFailBackoff 续期失败后的退避。死 RT（STS5.1806）无法自愈，
+	// 每轮重打只会白白增加上游风控面；临时故障（网络/5xx）则要快重试，否则
+	// 短寿命 RT 账号会在退避窗口里彻底过期。
+	keepaliveFailBackoff = time.Hour
+	keepaliveRetryAfter  = 10 * time.Minute
+)
+
+// kaBackoffFor 按错误类型选退避时长：RT 已死 → 长退避；其余 → 快重试。
+func kaBackoffFor(err error) time.Duration {
+	if err == nil {
+		return keepaliveRetryAfter
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "STS5.1806") || strings.Contains(msg, "refresh code has expired") {
+		return keepaliveFailBackoff
+	}
+	return keepaliveRetryAfter
+}
+
+// KeepaliveAll 巡检全部账号，把临期凭证续掉并返回逐账号摘要行。
+//
+// 判定条件（满足其一即续）：
+//  1. access token 进入 RefreshLead（15 分钟）窗口——正常账号每天一次；
+//  2. refresh token 剩余寿命不足 refreshTokenLead（20 分钟）——短寿命 RT 专用。
+//
+// 与签到共用 checkin 闸门：两个批量动作绝不同时打上游。
+func (g *Gateway) KeepaliveAll() []string {
+	ok, note := g.checkin.TryAcquire(batchgate.Hold{Name: "凭证保活", Checkin: false})
+	if !ok {
+		log.Printf("[codearts] keepalive: 本次触发跳过（闸门互斥），%s", note)
+		return nil
+	}
+	defer g.checkin.Release()
+	now := time.Now()
+	var out []string
+	first := true
+	for _, uid := range g.pool.UIDs() {
+		cred := g.pool.Get(uid)
+		if cred == nil || !cred.Valid() {
+			continue
+		}
+		stsDue := cred.NeedsRefresh(RefreshLead, now)
+		rtDue := cred.RefreshTokenExpiring(refreshTokenLead, now)
+		if !stsDue && !rtDue {
+			continue
+		}
+		// 失败退避中：跳过（死 RT 重打上游无收益）。
+		if g.kaBackedOff(uid, now) {
+			continue
+		}
+		// 已无法自愈（缺 RT / OAuth 上下文，或 RT 已过期 → 上游 STS5.1806）：
+		// 再打上游只会放大风控，按长退避每小时提示一次「需重新登录」即可。
+		if need, reason := cred.NeedsRelogin(now); need {
+			out = append(out, uid+": "+reason)
+			g.kaFailAt(uid, now.Add(keepaliveFailBackoff))
+			continue
+		}
+		// 账号间错峰。这里用秒级档：本动作只有一个 token 请求，且短寿命 RT
+		// 场景下必须尽快轮到下一个账号（分钟级错峰会把 RT 熬死）。
+		if !first {
+			time.Sleep(stagger.Quick())
+		}
+		first = false
+		oldRT := cred.RefreshToken
+		// stsDue 走常规判据（force=false）；只有「STS 还新鲜但 RT 快死」才强刷。
+		fresh, err := g.RefreshSingleFlight(uid, cred, rtDue && !stsDue)
+		if err != nil {
+			out = append(out, uid+": 续期失败 "+err.Error())
+			g.kaFailAt(uid, now.Add(kaBackoffFor(err)))
+			continue
+		}
+		// RefreshSingleFlight 在「提前续期失败但旧凭据未过期」时返回旧凭据 + nil，
+		// 不能当成续期成功（否则短寿命 RT 会一直被记成健康）。
+		if fresh.RefreshToken == oldRT {
+			out = append(out, uid+": 续期未生效（上游拒绝，旧凭据仍在用）")
+			g.kaFailAt(uid, now.Add(keepaliveRetryAfter))
+			continue
+		}
+		g.kaClear(uid)
+		if rtExp, ok := fresh.RefreshTokenExpiry(); ok {
+			left := time.Until(rtExp)
+			out = append(out, fmt.Sprintf("%s: 续期成功（refresh token 剩余 %s）", uid, left.Round(time.Minute)))
+			if left < time.Hour {
+				log.Printf("[codearts] keepalive %s: 上游只签发了 %s 寿命的 refresh token（短寿命，下一轮继续续期）",
+					uid, left.Round(time.Second))
+			}
+		} else {
+			out = append(out, uid+": 续期成功")
+		}
+	}
+	return out
+}
+
+// kaBackedOff 该账号是否仍在续期失败退避期内（调用方必须持有 checkin 闸门）。
+func (g *Gateway) kaBackedOff(uid string, now time.Time) bool {
+	until, ok := g.kaFail[uid]
+	return ok && now.Before(until)
+}
+
+// kaFailAt 记录续期失败退避截止时间（调用方必须持有 checkin 闸门）。
+func (g *Gateway) kaFailAt(uid string, until time.Time) { g.kaFail[uid] = until }
+
+// kaClear 续期成功后清掉退避记录（调用方必须持有 checkin 闸门）。
+func (g *Gateway) kaClear(uid string) { delete(g.kaFail, uid) }
+
+// KeepaliveLogLines scheduler 渠道保活钩子入口（每日保活时点顺带巡检一次）。
+func (g *Gateway) KeepaliveLogLines() []string { return g.KeepaliveAll() }
+
+// StartKeepalive 独立保活循环：进程生命周期内每 keepaliveEvery 巡检一次。
+// 存在意义是覆盖「refresh token 寿命短于签到周期」的场景——每日签到只有
+// 一两个时点，撑不住 13 分钟寿命的 RT。
+//
+// 首轮不等待：启动即巡检一遍（重启后凭证可能已经临期，先补上再进循环）。
+func (g *Gateway) StartKeepalive(stop <-chan struct{}) {
+	go func() {
+		for _, line := range g.KeepaliveAll() {
+			log.Printf("[codearts] keepalive %s", line)
+		}
+		timer := time.NewTimer(keepaliveEvery + stagger.FireJitter())
+		defer timer.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-timer.C:
+				for _, line := range g.KeepaliveAll() {
+					log.Printf("[codearts] keepalive %s", line)
+				}
+				timer.Reset(keepaliveEvery + stagger.FireJitter())
+			}
+		}
+	}()
 }
 
 // CheckinOneHandler POST /panel/api/codearts/accounts/{uid}/checkin：单账号每日福利动作。

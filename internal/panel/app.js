@@ -363,7 +363,7 @@ let lastPackagesAt = 0;
 let expFetching = false;                       // 到期卡片在途标记（防重复打上游）
 const EXP_FRESH_MS = 2 * 60 * 1000;            // 缓存新鲜窗口：2 分钟内复用
 
-const TITLES = { accounts: '账号池', trae: 'TRAE 渠道', cosy: 'Qoder 渠道', loomy: 'Loomy 渠道', comate: 'Comate 渠道', apichan: 'API 渠道', usage: '用量', packages: '积分构成', taskscenter: '任务中心', models: '模型与档位', config: '配置', logs: '运行日志' };
+const TITLES = { accounts: '腾讯渠道', trae: '字节渠道', cosy: '阿里渠道', hw: '华为渠道', other: '其他渠道', apichan: 'API 渠道', usage: '用量', packages: '积分构成', taskscenter: '任务中心', models: '模型与档位', config: '配置', logs: '运行日志' };
 function go(v) {
   view = v;
   document.querySelectorAll('.view').forEach(s => s.hidden = s.id !== 'view-' + v);
@@ -377,8 +377,8 @@ function go(v) {
   if (v === 'packages') loadPackages();
   if (v === 'trae') loadTrae();
   if (v === 'cosy') loadCosy();
-  if (v === 'loomy') loadLoomy();
-  if (v === 'comate') loadComate();
+  if (v === 'hw') loadHw();
+  if (v === 'other') loadOther();
   if (v === 'apichan') loadApiChan();
   // 到期提醒卡片不再「打开账号池就自动查」：逐账号实时查上游，账号一多打开面板
   // 就卡死。数据只由卡片上的「检查」按钮显式触发；卡片初始隐藏。
@@ -986,7 +986,7 @@ function mgRenderChips() {
   //   - 渠道前缀条目（trae:/qoder:/.../doubao:）
   //   - 图像生成条目（image_generation 标记，/v1/images/* 专用）
   //   - cn:/global: 前缀条目（模型组条目本就写全前缀形态，chips 应给出同样的值）
-  const PREFIXED = /^(trae|qoder|qodercn|qwenwork|codearts|officeace|autoclaw|doubao|loomy|comate|cn|global):/;
+  const PREFIXED = /^(trae|qoder|qodercn|qwenwork|codearts|officeace|autoclaw|doubao|loomy|comate|aiwork|cn|global):/;
   const chipList = mdAll.slice(0, 80);
   for (const m of mdAll.slice(80)) {
     if (PREFIXED.test(String(m.id || '')) || m.image_generation) chipList.push(m);
@@ -1546,9 +1546,11 @@ async function loadTrae(quiet) {
       (traeOrder ? ' · 手工使用顺序生效中' : '');
     renderTraeAccounts(st.accounts || []);
   } catch (e) {
-    if (String(e.message).includes('404')) { traeSetDisabledUI(true); return; }
-    if (!quiet) toast('读取 TRAE 渠道失败：' + e.message, 'err');
+    if (String(e.message).includes('404')) { traeSetDisabledUI(true); }
+    else if (!quiet) { toast('读取 TRAE 渠道失败：' + e.message, 'err'); return; }
   }
+  // 豆包工作同属「字节渠道」视图：单独探测（404 只隐藏该 box）。
+  await probeGroup(['doubao'], quiet);
 }
 function renderTraeAccounts(list) {
   const tb = $('traeBody');
@@ -1799,34 +1801,76 @@ $('btnTraeCheckin').onclick = async () => {
   finally { b.disabled = false; }
 };
 
-/* ── Qoder 渠道（COSY 三渠道：qoder / qodercn / qwenwork）──────────
-   每渠道一个 box：状态探测 404 = 渠道未装配（隐藏 box）；三 box 全 404 =
-   显示「渠道未启用」整卡。账号行操作对齐 TRAE 视图（启停/刷新/移除），
-   qoder 另有设备流登录，qodercn 另有签到/查余额。 */
-const COSY_CHANNELS = ['qoder', 'qodercn', 'qwenwork', 'codearts', 'doubao', 'officeace', 'autoclaw'];
+/* ── 渠道分组（COSY 协议族）─────────────────────────────────────────
+   阿里渠道 = qoder / qodercn / aiwork / qwenwork；
+   华为渠道 = codearts / officeace；
+   其他渠道 = autoclaw / loomy / comate。
+   每渠道一个 box：状态探测 404 = 渠道未装配（隐藏 box）；全 404 = 显示「未启用」整卡。
+   账号行操作对齐 TRAE 视图（启停/刷新/移除），aiwork 另有额度列/签到。 */
+const COSY_CHANNELS = ['qoder', 'qodercn', 'aiwork', 'qwenwork'];
+const HW_CHANNELS = ['codearts', 'officeace'];
+const OTHER_COSY_CHANNELS = ['autoclaw'];
 let cosyLoginPending = null, cosyLoginTimer = null, cosyLoginCh = null;
-let cosyEnabled = { qoder: null, qodercn: null, qwenwork: null, codearts: null, doubao: null, officeace: null, autoclaw: null }; // null=未知（未探测）
+let cosyEnabled = { qoder: null, qodercn: null, aiwork: null, qwenwork: null, codearts: null, officeace: null, autoclaw: null }; // null=未知（未探测）
 
-async function loadCosy(quiet) {
-  // 并发探测三渠道状态（404 = 未装配 → 隐藏对应 box）。全 404 显示整卡提示。
-  const results = await Promise.all(COSY_CHANNELS.map(async ch => {
-    try { const st = await api(ch + '/status'); return { ch, st }; }
-    catch (e) { if (String(e.message).includes('404')) return { ch, st: null }; throw e; }
+// probeChannel 探测单渠道状态；404（未装配）返回 null。
+async function probeChannel(ch) {
+  try { return await api(ch + '/status'); }
+  catch (e) { if (String(e.message).includes('404')) return null; throw e; }
+}
+
+// probeGroup 并发探测一组渠道，逐 box 隐藏/显示并渲染账号表；返回是否有任一渠道装配。
+async function probeGroup(channels, quiet) {
+  const results = await Promise.all(channels.map(async ch => {
+    try { return { ch, st: await probeChannel(ch) }; }
+    catch (e) { throw e; }
   }));
   let any = false;
   for (const { ch, st } of results) {
     const box = $('cosyBox-' + ch);
     const on = !!st;
     cosyEnabled[ch] = on;
-    box.hidden = !on;
+    if (box) box.hidden = !on;
     if (!on) continue;
     any = true;
     $('cosyNote-' + ch).textContent = st.servable ? '渠道可服务' : (st.has_accounts ? '账号均在冷却/禁用' : '暂无账号');
     await renderCosyAccounts(ch, quiet);
     if (ch === 'qoder') await loadQoderActivity();
   }
+  return any;
+}
+
+async function loadCosy(quiet) {
+  const any = await probeGroup(COSY_CHANNELS, quiet);
   $('cosyDisabled').hidden = any;
   $('cosyMain').style.display = any ? '' : 'none';
+}
+
+/* 华为渠道：CodeArts / OfficeAce */
+async function loadHw(quiet) {
+  const any = await probeGroup(HW_CHANNELS, quiet);
+  $('hwDisabled').hidden = any;
+  $('hwMain').style.display = any ? '' : 'none';
+}
+
+/* 其他渠道：AutoClaw（COSY 通用）+ Loomy / Comate（各自导入制） */
+async function loadOther(quiet) {
+  const anyCosy = await probeGroup(OTHER_COSY_CHANNELS, quiet);
+  const anyLoomy = await loadLoomy(quiet);
+  const anyComate = await loadComate(quiet);
+  const any = anyCosy || anyLoomy || anyComate;
+  $('otherDisabled').hidden = any;
+  $('otherMain').style.display = any ? '' : 'none';
+}
+
+// reloadChannel 按渠道所属分组刷新对应视图（账号操作后调用）。
+function reloadChannel(ch) {
+  if (ch === 'doubao') loadTrae(true);
+  else if (HW_CHANNELS.includes(ch)) loadHw(true);
+  else if (ch === 'loomy') loadLoomy(true);
+  else if (ch === 'comate') loadComate(true);
+  else if (OTHER_COSY_CHANNELS.includes(ch)) loadOther(true);
+  else loadCosy(true);
 }
 
 /* Qoder 活跃天数快照：纯本地状态，不触发上游请求，5s 轮询可安全调用。
@@ -1852,7 +1896,7 @@ async function loadQoderActivity() {
   ).join('\n\n');
 }
 /* ── Loomy 渠道（讯飞 Loomy：导入制，无登录流/无签到）────────────────
-   独立视图（左侧「Loomy 渠道」）：登录态来自桌面端 auth-session.json 导入。
+   归入「其他渠道」视图：登录态来自桌面端 auth-session.json 导入。
    账号行操作复用 cosy-* 事件委托（后端 handler 同形态），余额列展示可用积分。 */
 let loomyEnabled = null; // null=未知（未探测）
 
@@ -1863,15 +1907,15 @@ async function loadLoomy(quiet) {
   catch (e) {
     if (!String(e.message).includes('404')) {
       if (!quiet) toast('读取 Loomy 渠道状态失败：' + e.message, 'err');
-      return;
+      return false;
     }
   }
   loomyEnabled = !!st;
   box.hidden = !st;
-  $('loomyDisabled').hidden = !!st;
-  if (!st) return;
+  if (!st) return false;
   $('cosyNote-loomy').textContent = st.servable ? '渠道可服务' : (st.has_accounts ? '账号均在冷却/禁用' : '暂无账号');
   await renderLoomyAccounts(quiet);
+  return true;
 }
 
 async function renderLoomyAccounts(quiet) {
@@ -1947,7 +1991,7 @@ $('btnLoomyModels').onclick = async () => {
 };
 
 /* ── Comate 渠道（百度 Comate：license key 导入制，无登录流/无签到/无积分）──
-   独立视图（左侧「Comate 渠道」）：凭证就是 license key（UUID 形态），粘贴即导入。
+   归入「其他渠道」视图：凭证就是 license key（UUID 形态），粘贴即导入。
    账号行操作复用 cosy-* 事件委托（后端 handler 同形态），无余额列/积分按钮。 */
 let comateEnabled = null; // null=未知（未探测）
 
@@ -1958,15 +2002,15 @@ async function loadComate(quiet) {
   catch (e) {
     if (!String(e.message).includes('404')) {
       if (!quiet) toast('读取 Comate 渠道状态失败：' + e.message, 'err');
-      return;
+      return false;
     }
   }
   comateEnabled = !!st;
   box.hidden = !st;
-  $('comateDisabled').hidden = !!st;
-  if (!st) return;
+  if (!st) return false;
   $('cosyNote-comate').textContent = st.servable ? '渠道可服务' : (st.has_accounts ? '账号均在冷却/禁用' : '暂无账号');
   await renderComateAccounts(quiet);
+  return true;
 }
 
 async function renderComateAccounts(quiet) {
@@ -2033,8 +2077,8 @@ $('btnComateModels').onclick = async () => {
   finally { b.disabled = false; }
 };
 
-/* 账号表列数：三渠道（qoder/qodercn/qwenwork）有「余额」列，其余无。 */
-function cosyCols(ch) { return (ch === 'qoder' || ch === 'qodercn' || ch === 'qwenwork') ? 6 : 5; }
+/* 账号表列数：qoder/qodercn/qwenwork/aiwork 有额度/余额列，其余无。 */
+function cosyCols(ch) { return (ch === 'qoder' || ch === 'qodercn' || ch === 'qwenwork' || ch === 'aiwork') ? 6 : 5; }
 async function renderCosyAccounts(ch, quiet) {
   const tb = $('cosyBody-' + ch);
   let list;
@@ -2046,6 +2090,7 @@ async function renderCosyAccounts(ch, quiet) {
   if (!list.length) {
     const tip = ch === 'qoder' ? '点右上角「设备流登录」添加账号，或粘贴凭证 JSON 导入'
       : ch === 'qodercn' ? '点右上角「导入凭证」粘贴账号 JSON（嵌套 auth/account 或扁平形态）'
+      : ch === 'aiwork' ? '点右上角「导入凭证」粘贴 sk（sk-...），或凭证 JSON / 控制面 .env 文本'
       : ch === 'codearts' ? '点右上角「Web 登录」完成华为云授权（portal 自动回调落盘），或粘贴凭证 JSON 导入'
       : ch === 'doubao' ? '点右上角「导入凭证」粘贴 www.doubao.com 的 sessionid cookie 值（DevTools → Application → Cookies → sessionid）'
       : ch === 'officeace' ? '点右上角「Web 登录」完成华为云授权（云端轮询取码自动落盘），或粘贴凭证 JSON 导入'
@@ -2056,10 +2101,16 @@ async function renderCosyAccounts(ch, quiet) {
   }
   tb.innerHTML = list.map(s => {
     let cls = '', tag;
+    // need_relogin：凭据已无法续期自愈（缺 RT / RT 已过期，上游 STS5.1806），
+    // 任何保活都刷不回来，只能重新 Web 登录授权。
     if (s.disabled) { cls = 'off'; tag = '<span class="tag bad">已禁用</span>'; }
+    else if (s.need_relogin) { cls = 'off'; tag = '<span class="tag bad">需重新登录</span>'; }
     else if (s.cooling) { cls = 'cool'; tag = '<span class="tag warn">冷却中</span>'; }
     else tag = '<span class="tag ok">可用</span>';
-    const note = s.reason ? '<div class="hint" style="font-size:11.5px;color:var(--ink-3);margin-top:3px">' + esc(s.reason) + '</div>' : '';
+    const note = (s.reason || s.relogin_reason)
+      ? '<div class="hint" style="font-size:11.5px;color:var(--ink-3);margin-top:3px">' +
+        esc(s.reason || s.relogin_reason) + '</div>'
+      : '';
     // qoder：上次签到时间与结果（含「无活动/风控/凭证过期」等可读原因）。
     const ckNote = ch === 'qoder' && s.last_checkin_at
       ? '<div class="hint" style="font-size:11.5px;color:var(--ink-3)">上次签到 ' +
@@ -2068,6 +2119,7 @@ async function renderCosyAccounts(ch, quiet) {
     const name = s.nickname ? esc(s.nickname) : '<span class="hint">未命名</span>';
     const sub = ch === 'qoder' ? (s.email || '')
       : ch === 'qodercn' ? (s.plan || '')
+      : ch === 'aiwork' ? ''
       : ch === 'codearts' ? (s.user_name || '')
       : ch === 'doubao' ? ''
       : ch === 'officeace' ? (s.base_url || '')
@@ -2081,11 +2133,13 @@ async function renderCosyAccounts(ch, quiet) {
     const expAtMs = s.expires_at_ms || 0;
     const expAt = s.dt_expires_at || s.token_expires_at || 0;
     let exp = '—';
-    if (ch === 'doubao') exp = s.until ? new Date(s.until).toLocaleString() : '—';
+    if (ch === 'doubao' || ch === 'aiwork') exp = s.until ? new Date(s.until).toLocaleString() : '—';
     else if (expAtMs > 0) exp = new Date(expAtMs).toLocaleString();
     else if (expAt > 0) exp = new Date(expAt * 1000).toLocaleString();
-    const balance = (ch === 'qodercn' || ch === 'qwenwork')
-      ? '<td>' + (s.credits > 0 || s.exhausted ? (s.exhausted ? '<span class="tag bad">已耗尽</span>' : s.credits) : (s.credits || '—')) + '</td>'
+    const balance = (ch === 'qodercn' || ch === 'qwenwork' || ch === 'aiwork')
+      ? '<td>' + (ch === 'aiwork'
+          ? (s.credits > 0 ? s.credits : (s.credits === 0 ? '<span class="tag bad">已耗尽</span>' : '—'))
+          : (s.credits > 0 || s.exhausted ? (s.exhausted ? '<span class="tag bad">已耗尽</span>' : s.credits) : (s.credits || '—'))) + '</td>'
       : ch === 'qoder'
       ? '<td>' + (!s.balance_known ? '—'
           : (s.exhausted ? '<span class="tag bad">已耗尽</span>' : (s.balance_remain > 0 ? s.balance_remain : '<span class="tag warn">0</span>'))) + '</td>'
@@ -2095,13 +2149,13 @@ async function renderCosyAccounts(ch, quiet) {
       : '<button class="xs" data-a="cosy-disable" data-ch="' + ch + '" data-u="' + esc(s.uid) + '">禁用</button>';
     // 按钮顺序固定两段：签到 → 积分余额 → （渠道特有 → 启停/刷新/凭证/移除）。
     const checkinBtn =
-      (ch === 'qoder' || ch === 'qodercn' || ch === 'qwenwork' || ch === 'codearts'
+      (ch === 'qoder' || ch === 'qodercn' || ch === 'qwenwork' || ch === 'codearts' || ch === 'aiwork'
         ? '<button class="xs ghost" data-a="cosy-checkin" data-ch="' + ch + '" data-u="' + esc(s.uid) + '"' +
           (s.checkin_done ? ' title="今日已签到；点击可重新执行"' : ' title="只签这一个账号（单次上游调用，立即返回）"') + '>' +
           (s.checkin_done ? '已签' : '签到') + '</button>'
         : '');
     const creditsBtn =
-      (ch === 'qoder' || ch === 'qodercn' || ch === 'qwenwork'
+      (ch === 'qoder' || ch === 'qodercn' || ch === 'qwenwork' || ch === 'aiwork'
         ? '<button class="xs" data-a="cosy-credits" data-ch="' + ch + '" data-u="' + esc(s.uid) + '">' + (ch === 'qoder' ? '余额' : '积分') + '</button>'
         : '') +
       (ch === 'codearts' ? '<button class="xs" data-a="cosy-balance" data-ch="' + ch + '" data-u="' + esc(s.uid) + '">查余额</button>' : '') +
@@ -2140,7 +2194,7 @@ document.addEventListener('click', async ev => {
     try {
       await api(ch + '/accounts/' + enc, { method: 'PATCH', body: JSON.stringify({ action: act === 'cosy-enable' ? 'enable' : 'disable' }) });
       toast(act === 'cosy-enable' ? '已启用' : '已禁用', 'ok');
-      ch === 'comate' ? loadComate(true) : loadCosy(true);
+      reloadChannel(ch);
     } catch (e) { toast('操作失败：' + e.message, 'err'); b.disabled = false; }
     return;
   }
@@ -2151,7 +2205,7 @@ document.addEventListener('click', async ev => {
       if (r.already) toast('今日已保活', 'ok');
       else if (r.ok) toast('保活成功（模型 ' + (r.model || '—') + '，累计活跃 ' + (r.active_days || 0) + ' 天）', 'ok');
       else toast('保活失败：' + (r.msg || '未知原因'), 'err');
-      loadCosy(true);
+      reloadChannel(ch);
     } catch (e) { toast('保活失败：' + e.message, 'err'); }
     finally { b.disabled = false; }
     return;
@@ -2165,8 +2219,8 @@ document.addEventListener('click', async ev => {
       // loomy 的 refresh 是探活 + 积分回写（session 不存在续期概念）；
       // comate 的 refresh 是 license key 探活（无积分回写）。
       if (ch === 'doubao') toast(r.ok ? 'sessionid 有效' : 'sessionid 已失效，请重新导入', r.ok ? 'ok' : 'err');
-      else toast(ch === 'loomy' ? '已刷新（探活通过，积分已回写）' : ch === 'comate' ? '已刷新（key 探活通过）' : 'Token 已刷新', 'ok');
-      ch === 'comate' ? loadComate(true) : loadCosy(true);
+      else toast(ch === 'loomy' ? '已刷新（探活通过，积分已回写）' : ch === 'comate' ? '已刷新（key 探活通过）' : ch === 'aiwork' ? '已刷新（sk 探活通过，额度已回写）' : 'Token 已刷新', 'ok');
+      reloadChannel(ch);
     } catch (e) { toast('刷新失败：' + e.message, 'err'); }
     finally { b.disabled = false; b.textContent = idle; }
     return;
@@ -2185,7 +2239,7 @@ document.addEventListener('click', async ev => {
         msg += '\n' + r.buckets.map(x => x.name + ': ' + (x.remain ?? '—') + (x.total != null ? '/' + x.total : '')).join('，');
       }
       toast(msg, r.exceeded ? 'err' : 'ok');
-      loadCosy(true);
+      reloadChannel(ch);
     } catch (e) { toast('查询失败：' + e.message, 'err'); }
     finally { b.disabled = false; }
     return;
@@ -2198,17 +2252,24 @@ document.addEventListener('click', async ev => {
     b.disabled = true; b.textContent = '签到中…';
     try {
       const r = await api(ch + '/accounts/' + enc + '/checkin', { method: 'POST' });
-      // 阶段标签：直接看出卡在「列表请求失败 / 列表为空 / 缺风控头 / 领取被拒 / 凭证过期」。
-      const stage = { ok: '成功', already: '已领过', list_empty: '列表为空', no_risk: '缺风控头', token_expired: '凭证过期', risk_limited: '风控限制', upstream_error: '上游异常', claim_rejected: '领取被拒', unknown_status: '状态未知' }[r.stage] || '';
-      const pfx = stage && stage !== '成功' ? '[' + stage + '] ' : '';
-      let msg;
-      if (r.already) msg = '今天已签到';
-      else if (r.reward > 0) msg = '签到成功，领取 ' + r.reward + ' credits' + (r.days > 0 ? '（' + r.days + ' 天有效）' : '');
-      else if (r.no_claim) msg = pfx + (r.msg || '今日无可领取的签到活动');
-      else if (r.credits > 0) msg = '签到成功，领取 ' + r.credits + ' 积分';
-      else msg = pfx + (r.msg || '签到完成');
-      toast(msg, (r.ok || r.already) ? 'ok' : (r.no_claim ? 'warn' : 'err'));
-      loadCosy(true);
+      if (ch === 'aiwork') {
+        // AiWork 返回面向日志的一行文本（line）；失败时同样带原因（如仅 sk 无控制面凭证）。
+        const line = String(r.line || '');
+        const bad = /失败|不支持|不存在/.test(line);
+        toast(line || '签到完成', bad ? 'err' : 'ok');
+      } else {
+        // 阶段标签：直接看出卡在「列表请求失败 / 列表为空 / 缺风控头 / 领取被拒 / 凭证过期」。
+        const stage = { ok: '成功', already: '已领过', list_empty: '列表为空', no_risk: '缺风控头', token_expired: '凭证过期', risk_limited: '风控限制', upstream_error: '上游异常', claim_rejected: '领取被拒', unknown_status: '状态未知' }[r.stage] || '';
+        const pfx = stage && stage !== '成功' ? '[' + stage + '] ' : '';
+        let msg;
+        if (r.already) msg = '今天已签到';
+        else if (r.reward > 0) msg = '签到成功，领取 ' + r.reward + ' credits' + (r.days > 0 ? '（' + r.days + ' 天有效）' : '');
+        else if (r.no_claim) msg = pfx + (r.msg || '今日无可领取的签到活动');
+        else if (r.credits > 0) msg = '签到成功，领取 ' + r.credits + ' 积分';
+        else msg = pfx + (r.msg || '签到完成');
+        toast(msg, (r.ok || r.already) ? 'ok' : (r.no_claim ? 'warn' : 'err'));
+      }
+      reloadChannel(ch);
     } catch (e) { toast('签到失败：' + e.message, 'err'); }
     finally { b.disabled = false; b.textContent = old; }
     return;
@@ -2232,7 +2293,7 @@ document.addEventListener('click', async ev => {
         const sub = r.subscription || {};
         toast('可用 ' + sub.available + ' ' + (sub.unit || '积分') + '（套餐 ' + sub.remainQuota + ' + 奖励 ' + ((sub.available || 0) - (sub.remainQuota || 0)) + '）', 'ok');
       }
-      loadCosy(true);
+      reloadChannel(ch);
     } catch (e) { toast('查询失败：' + e.message, 'err'); }
     finally { b.disabled = false; }
     return;
@@ -2254,13 +2315,14 @@ document.addEventListener('click', async ev => {
     try {
       await api(ch + '/accounts/' + enc, { method: 'DELETE' });
       toast('已移除', 'ok');
-      ch === 'comate' ? loadComate(true) : loadCosy(true);
+      reloadChannel(ch);
     } catch (e) { toast('移除失败：' + e.message, 'err'); b.disabled = false; }
   }
 });
 
-/* 凭证导入（每渠道独立 pad + 按钮） */
-COSY_CHANNELS.forEach(ch => {
+/* 凭证导入（每渠道独立 pad + 按钮；覆盖全部 COSY 形态渠道，含华为/其他分组） */
+const COSY_IMPORT_CHANNELS = COSY_CHANNELS.concat(HW_CHANNELS, OTHER_COSY_CHANNELS, ['doubao']);
+COSY_IMPORT_CHANNELS.forEach(ch => {
   $('btnCosyImportToggle-' + ch).onclick = () => { $('cosyImportPad-' + ch).hidden = !$('cosyImportPad-' + ch).hidden; };
   $('btnCosyImport-' + ch).onclick = async () => {
     const t = $('cosyImportText-' + ch).value.trim();
@@ -2272,7 +2334,7 @@ COSY_CHANNELS.forEach(ch => {
       note.textContent = '';
       $('cosyImportText-' + ch).value = '';
       toast('已添加 ' + ch + ' 账号 ' + (r.nickname || r.uid || r.name || ''), 'ok');
-      loadCosy(true);
+      reloadChannel(ch);
     } catch (e) { note.textContent = '导入失败：' + e.message; }
   };
 });
@@ -2328,7 +2390,7 @@ async function pollCosyLogin() {
       stopCosyLogin();
       cosySetLoginUI(ch, false);
       cosyLoginPending = null;
-      if (r.status === 'ok') { toast(ch + ' 账号已添加：' + (r.name || r.uid), 'ok'); loadCosy(true); }
+      if (r.status === 'ok') { toast(ch + ' 账号已添加：' + (r.name || r.uid), 'ok'); reloadChannel(ch); }
       else toast('登录' + (r.status === 'expired' ? '会话已过期' : '失败') + '：' + (r.error || ''), 'err');
     }
   } catch (e) {
@@ -2345,7 +2407,7 @@ async function pollCosyLogin() {
    codearts（活动福利每日签到领积分：拉活动列表 → 领取 → 确认到账）后台执行，
    结果看运行日志；忙时后端 409，toast 显示占用方与是否需重新触发。
    officeace / autoclaw 保持各自绑定。 */
-const COSY_CHECKIN_CHANNELS = ['qoder', 'qodercn', 'qwenwork', 'codearts'];
+const COSY_CHECKIN_CHANNELS = ['qoder', 'qodercn', 'qwenwork', 'codearts', 'aiwork'];
 COSY_CHECKIN_CHANNELS.forEach(ch => {
   $('btnCosyCheckin-' + ch).onclick = async () => {
     const b = $('btnCosyCheckin-' + ch);
@@ -2390,6 +2452,13 @@ $('btnCosyModels-qwenwork').onclick = async () => {
   const b = $('btnCosyModels-qwenwork');
   b.disabled = true;
   try { const r = await api('qwenwork/models/refresh', { method: 'POST' }); toast('模型目录已刷新：' + r.count + ' 个', 'ok'); }
+  catch (e) { toast('刷新失败（静态兜底生效中）：' + e.message, 'err'); }
+  finally { b.disabled = false; }
+};
+$('btnCosyModels-aiwork').onclick = async () => {
+  const b = $('btnCosyModels-aiwork');
+  b.disabled = true;
+  try { const r = await api('aiwork/models/refresh', { method: 'POST' }); toast('模型目录已刷新：' + (r.count || 0) + ' 个', 'ok'); }
   catch (e) { toast('刷新失败（静态兜底生效中）：' + e.message, 'err'); }
   finally { b.disabled = false; }
 };
@@ -2439,7 +2508,7 @@ $('btnCosyVerify-autoclaw').onclick = async () => {
     $('cosyLoginMsg-autoclaw').textContent = '登录成功：' + (r.name || r.uid);
     $('cosyCode-autoclaw').value = '';
     toast('登录成功，账号已加入列表', 'ok');
-    loadCosy(true);
+    reloadChannel('autoclaw');
   } catch (e) { toast('登录失败：' + e.message, 'err'); }
   finally { b.disabled = false; }
 };
@@ -2450,7 +2519,7 @@ $('btnAcDesktop-autoclaw').onclick = async () => {
   try {
     const r = await api('autoclaw/desktop/import', { method: 'POST', body: JSON.stringify({}) });
     toast('已导入桌面端登录态：' + (r.name || r.uid), 'ok');
-    loadCosy(true);
+    reloadChannel('autoclaw');
   } catch (e) { toast('导入桌面端登录态失败：' + e.message, 'err'); }
   finally { b.disabled = false; }
 };
@@ -2501,6 +2570,8 @@ function refreshVisible() {
   else if (view === 'logs') loadLogs();
   else if (view === 'trae') loadTrae(true);
   else if (view === 'cosy') loadCosy(true);
+  else if (view === 'hw') loadHw(true);
+  else if (view === 'other') loadOther(true);
   else if (view === 'taskscenter') reattachQueueView();
 }
 function start() {
@@ -2544,6 +2615,7 @@ const AUTO_TASKS = {
   'expert_use_bowangwang': '召唤指定专家「直播电商教练」并真实对话一次（指定专家体验任务）',
   'WorkBuddy_Valorant': '搜索定位「无畏契约拼豆专家」并召唤+真实对话一次（活动限定任务）',
   'skill_1': '真实对话 + skill_info 技能加载事件（实测点亮）',
+  'skill_share': '创建技能分享链接 + 上报分享动作（+50c+5e，纯 HTTP 实测点亮）',
   'school_season': '校园日（小程序口径）：accept → mini 对话+activityId 上报 → 领奖（+100c+5e）',
   'Sequential_Tasks_1': '小程序首对话（小程序口径）：accept → mini 对话上报 → 领奖（+100c+5e）',
   'Sequential_Tasks_2': '小程序选专家对话（小程序口径）：市场专家 id → accept → expert_actual_use 上报 → 领奖（+200c+5e）',

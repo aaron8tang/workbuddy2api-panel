@@ -4,7 +4,11 @@ package officeace
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -46,6 +50,24 @@ type Gateway struct {
 	// checkinMu 签到批量互斥：面板手动端点与 scheduler 定时钩子可能同时触发
 	// CheckinAll，忙时 TryLock 失败返回空（2026-10-23 事故整改第二阶段）。
 	checkinMu sync.Mutex
+
+	// kaFail 保活续期失败退避：uid → 下次可重试时间（死 refresh token 重打无收益）。
+	kaFail map[string]time.Time
+
+	// rf 续期单飞表：refresh token 一次性轮换，保活巡检与 ensureControlPlane
+	// （目录/倍率拉取触发）可能同时用同一个 RT 打上游，第二次必然被拒——
+	// 且「被拒」的那次还会把账号判死。同 key 并发只允许一个真请求，后来者
+	// 复用同一结果（见 codearts.RefreshSingleFlight）。
+	rf struct {
+		mu      sync.Mutex
+		flights map[string]*refreshFlight
+	}
+}
+
+// refreshFlight 一次续期的单飞状态。
+type refreshFlight struct {
+	done chan struct{}
+	err  error
 }
 
 // New 构建网关并加载凭证目录。
@@ -65,8 +87,9 @@ func New(cfg Config) *Gateway {
 	g := &Gateway{
 		cfg: cfg, upstream: func() *Upstream { up := NewUpstream(); up.UserAgent = cfg.UserAgent; return up }(), authDir: cfg.AuthDir,
 		cooled: map[string]time.Time{}, errCnt: map[string]int{},
-		logins: map[string]*LoginFlow{},
+		logins: map[string]*LoginFlow{}, kaFail: map[string]time.Time{},
 	}
+	g.rf.flights = map[string]*refreshFlight{}
 	g.ReloadAccounts()
 	return g
 }
@@ -152,14 +175,43 @@ func (g *Gateway) upsert(cred *Credential) {
 }
 
 // RefreshControlPlane 用一次性 refresh token + DPoP 私钥续期控制面并写回。
+// 单飞：同一 refresh token 的并发续期只发一次请求，后来者等结果（一次性令牌
+// 被并发消耗两次时，第二次必被判 invalid，账号会被误认为失效）。
 func (g *Gateway) RefreshControlPlane(cred *Credential) error {
 	cred.mu.Lock()
 	refreshToken := cred.RefreshToken
-	pair := cred.DpopKeyPair
 	cred.mu.Unlock()
 	if strings.TrimSpace(refreshToken) == "" {
 		return fmt.Errorf("OfficeAce 账号没有 refresh token，无法续期：请重新登录一次")
 	}
+	sum := sha256.Sum256([]byte(refreshToken))
+	key := cred.SafeUID() + ":" + hex.EncodeToString(sum[:8])
+
+	g.rf.mu.Lock()
+	if f, ok := g.rf.flights[key]; ok {
+		g.rf.mu.Unlock()
+		<-f.done
+		return f.err
+	}
+	f := &refreshFlight{done: make(chan struct{})}
+	g.rf.flights[key] = f
+	g.rf.mu.Unlock()
+	defer func() {
+		g.rf.mu.Lock()
+		delete(g.rf.flights, key)
+		g.rf.mu.Unlock()
+		close(f.done)
+	}()
+
+	f.err = g.refreshControlPlane(cred, refreshToken)
+	return f.err
+}
+
+// refreshControlPlane 真正的续期动作（单飞临界区内唯一执行者）。
+func (g *Gateway) refreshControlPlane(cred *Credential, refreshToken string) error {
+	cred.mu.Lock()
+	pair := cred.DpopKeyPair
+	cred.mu.Unlock()
 	ak, sk, st, pid, expiresAt, userName, nextRefresh, err := RefreshLogin(pair, refreshToken)
 	if err != nil {
 		return fmt.Errorf("OfficeAce 续期失败: %w", err)
@@ -185,6 +237,154 @@ func (g *Gateway) ensureControlPlane(cred *Credential) *Credential {
 		log.Printf("[officeace] 自动续期失败（%v）；转发不受影响（网关 Basic 不过期）", err)
 	}
 	return cred
+}
+
+// ---------------------------------------------------------------------------
+// 控制面凭证保活（独立巡检）
+// ---------------------------------------------------------------------------
+
+const (
+	// keepaliveEvery 保活巡检间隔。控制面 AK/SK 实测活约 2 小时，ExpiryMargin
+	// 是 30 分钟——10 分钟一轮能稳稳抢在过期前续掉。
+	keepaliveEvery = 10 * time.Minute
+	// refreshTokenLead refresh token 剩余寿命低于此值就提前轮换。
+	// 与 codearts 同因：上游可能签发远短于预期的 RT，只靠每日签到会漏。
+	refreshTokenLead = 20 * time.Minute
+	// keepaliveFailBackoff 续期失败后的退避。死 RT 无法自愈，重打只增风控面；
+	// 临时故障则快重试，否则短寿命 RT 会在退避窗口里彻底过期。
+	keepaliveFailBackoff = time.Hour
+	keepaliveRetryAfter  = 10 * time.Minute
+)
+
+// kaBackoffFor 按错误类型选退避时长：RT 已死 → 长退避；其余 → 快重试。
+func kaBackoffFor(err error) time.Duration {
+	if err == nil {
+		return keepaliveRetryAfter
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "refresh code has expired") || strings.Contains(msg, "invalid refresh token") {
+		return keepaliveFailBackoff
+	}
+	return keepaliveRetryAfter
+}
+
+// refreshTokenExpiry 解 refresh token（JWT）的 iat/exp；解析失败返回 false。
+func (c *Credential) refreshTokenExpiry() (iat, exp int64, ok bool) {
+	parts := strings.Split(strings.TrimSpace(c.RefreshToken), ".")
+	if len(parts) < 2 {
+		return 0, 0, false
+	}
+	seg := strings.TrimRight(strings.TrimSpace(parts[1]), "=")
+	raw, err := base64.RawURLEncoding.DecodeString(seg)
+	if err != nil {
+		return 0, 0, false
+	}
+	var claims struct {
+		Iat float64 `json:"iat"`
+		Exp float64 `json:"exp"`
+	}
+	if err := json.Unmarshal(raw, &claims); err != nil || claims.Exp <= 0 {
+		return 0, 0, false
+	}
+	return int64(claims.Iat), int64(claims.Exp), true
+}
+
+// refreshTokenDue refresh token 剩余寿命不足 refreshTokenLead 即需轮换。
+// 提前量按 token 自身寿命收窄（见 codearts 同名逻辑）：上游风控降级只签发
+// 十几分钟 RT 时，固定提前量会导致每轮巡检都续、把 counter 刷爆。
+func (c *Credential) refreshTokenDue(now time.Time) bool {
+	iat, exp, ok := c.refreshTokenExpiry()
+	if !ok {
+		return false
+	}
+	lead := refreshTokenLead
+	if iat > 0 && exp > iat {
+		life := time.Duration(exp-iat) * time.Second
+		if p := life / 3; p > 2*keepaliveEvery {
+			if p < lead {
+				lead = p
+			}
+		} else {
+			lead = 2 * keepaliveEvery
+		}
+	}
+	return time.Unix(exp, 0).Sub(now) < lead
+}
+
+// KeepaliveAll 巡检全部账号的控制面凭证：临期或 refresh token 快过期就续一次。
+// 与签到共用 checkinMu，两个批量动作绝不同时打上游。
+func (g *Gateway) KeepaliveAll() []string {
+	if !g.checkinMu.TryLock() {
+		log.Printf("[officeace] keepalive: 批量任务执行中，本次巡检跳过（闸门互斥）")
+		return nil
+	}
+	defer g.checkinMu.Unlock()
+	now := time.Now()
+	var out []string
+	first := true
+	for _, cred := range g.List() {
+		cred.mu.Lock()
+		hasRT := strings.TrimSpace(cred.RefreshToken) != ""
+		cpExpiring := cred.ControlPlaneExpiring()
+		rtDue := cred.refreshTokenDue(now)
+		needRelogin, reloginReason := cred.NeedsRelogin(now)
+		cred.mu.Unlock()
+		uid := cred.SafeUID()
+		// 已无法自愈（缺 RT，或 RT 已过期 → 上游 refresh code has expired）：
+		// 再打上游只会放大风控，按长退避每小时提示一次「需重新登录」即可。
+		if needRelogin {
+			if until, ok := g.kaFail[uid]; !ok || !now.Before(until) {
+				out = append(out, uid+": "+reloginReason)
+				g.kaFail[uid] = now.Add(kaBackoffFor(errors.New("refresh code has expired")))
+			}
+			continue
+		}
+		if !hasRT || (!cpExpiring && !rtDue) {
+			continue
+		}
+		if until, ok := g.kaFail[uid]; ok && now.Before(until) {
+			continue
+		}
+		// 秒级档错峰：单个 token 请求，短寿命 RT 场景要尽快轮到下一个账号。
+		if !first {
+			time.Sleep(stagger.Quick())
+		}
+		first = false
+		if err := g.RefreshControlPlane(cred); err != nil {
+			out = append(out, uid+": 续期失败 "+err.Error())
+			g.kaFail[uid] = now.Add(kaBackoffFor(err))
+			continue
+		}
+		delete(g.kaFail, uid)
+		out = append(out, uid+": 控制面凭据已续期")
+	}
+	return out
+}
+
+// KeepaliveLogLines scheduler 渠道保活钩子入口。
+func (g *Gateway) KeepaliveLogLines() []string { return g.KeepaliveAll() }
+
+// StartKeepalive 独立保活循环（进程生命周期内每 keepaliveEvery 巡检一次）。
+// 首轮不等待：启动即巡检一遍，补掉停机期间已经临期的凭证。
+func (g *Gateway) StartKeepalive(stop <-chan struct{}) {
+	go func() {
+		for _, line := range g.KeepaliveAll() {
+			log.Printf("[officeace] keepalive %s", line)
+		}
+		timer := time.NewTimer(keepaliveEvery + stagger.FireJitter())
+		defer timer.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-timer.C:
+				for _, line := range g.KeepaliveAll() {
+					log.Printf("[officeace] keepalive %s", line)
+				}
+				timer.Reset(keepaliveEvery + stagger.FireJitter())
+			}
+		}
+	}()
 }
 
 // ---------------------------------------------------------------------------
@@ -617,6 +817,10 @@ type StatusView struct {
 	HasControl    bool   `json:"has_control_plane"`
 	HasRefresh    bool   `json:"has_refresh"`
 	ExpiresAtMs   int64  `json:"expires_at_ms,omitempty"`
+	// NeedRelogin 控制面凭据已无法续期自愈（缺 RT / RT 已过期），只能重新登录。
+	NeedRelogin bool `json:"need_relogin,omitempty"`
+	// ReloginReason 需要重新登录的原因（NeedRelogin 为 true 时非空）。
+	ReloginReason string `json:"relogin_reason,omitempty"`
 	Cooling       bool   `json:"cooling"`
 	Until         string `json:"until,omitempty"`
 	Reason        string `json:"reason,omitempty"`
@@ -634,6 +838,9 @@ func (g *Gateway) AccountsHandler(w http.ResponseWriter, r *http.Request) {
 			CanForward: c.CanForward(), HasControl: c.HasControlPlane(),
 			HasRefresh: strings.TrimSpace(c.RefreshToken) != "",
 			ExpiresAtMs: c.ExpiresAtMs,
+		}
+		if need, reason := c.NeedsRelogin(now); need {
+			view.NeedRelogin, view.ReloginReason = true, reason
 		}
 		c.mu.Unlock()
 		g.mu.Lock()

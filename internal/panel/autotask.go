@@ -124,6 +124,11 @@ var autoActions = []autoAction{
 		run:      runSkillFresh,
 	},
 	{
+		TaskCode: "skill_share",
+		Desc:     "创建技能分享链接并上报分享动作（+50c +5e，已验证：纯 HTTP 可点亮）",
+		run:      runSkillShare,
+	},
+	{
 		TaskCode: "Expert_lighthouse",
 		Desc:     "真实轻量云专家召唤+使用链（chat 链带 has_expert，已验证：两账号点亮）",
 		run:      runExpertLighthouse,
@@ -965,6 +970,108 @@ func runSkillFresh(p *Panel, a *auth.Auth) (string, error) {
 		return "", fmt.Errorf("skill_info 事件: %w", err)
 	}
 	return "已上报真实对话 + skill_info 技能加载事件", nil
+}
+
+// skillShareAssets 可分享的市场技能候选（asset_id, 展示名）。
+//
+// asset_id 上游会校验真实性（不存在的 id 返回 100004「该资产暂不支持分享」），
+// 而技能市场列表接口对本站租户形态不可用（一律 100001 template_id required），
+// 故用**已验证可分享**的真实市场技能 id 兜底（8 账号实测均 ok）。按序尝试：
+// 前一个被上游拒绝（下架/权限变化）时自动换下一个。
+var skillShareAssets = []struct {
+	ID   string
+	Name string
+}{
+	{"skill_2097350077599879168", "润泽小馆·日报撰写"},
+	{"skill_2053081551970693120", "AI 小红书爆款文案"},
+}
+
+// runSkillShare 完成 skill_share「分享一个技能给好友」。
+//
+// 判据（2026-11-17 实测，纯 HTTP 三步，无需客户端）：
+//  1. POST open.workbuddy.cn /asset-shares/c2c/channels 建分享通道 → channel_id
+//  2. POST {billingBase}/v2/report 上报 skill_share_channel_action（userId 必带）
+//  3. 回读任务 progress 1/1 → Web 域 claim 领 +50c +5e
+func runSkillShare(p *Panel, a *auth.Auth) (string, error) {
+	t, err := p.taskByCode(a, "skill_share")
+	if err != nil {
+		return "", err
+	}
+	if t == nil {
+		return "该账号未下发此任务（活动未开始或已结束）", nil
+	}
+	if t.Claimed {
+		return "已领取", nil
+	}
+	target := t.Target
+	if target <= 0 {
+		target = 1
+	}
+	if t.Current >= target || t.AcceptStatus == "completed" {
+		credit, energy, err := p.cfg.Upstream.ClaimReward(a, "skill_share")
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("已领取奖励（+%dc +%de）", credit, energy), nil
+	}
+	if t.AcceptStatus == "not_accepted" || t.AcceptStatus == "" {
+		if err := p.cfg.Upstream.AcceptTasks(a, []string{"skill_share"}); err != nil {
+			return fmt.Sprintf("accept 失败: %v", err), nil
+		}
+		time.Sleep(reportGap)
+	}
+
+	// 建分享通道 + 上报分享动作：逐候选技能尝试（上游按 asset 真实性校验）。
+	var (
+		share     *upstream.SkillShare
+		assetID   string
+		assetName string
+		lastErr   error
+	)
+	for _, cand := range skillShareAssets {
+		s, err := p.cfg.Upstream.CreateSkillShareChannel(a, cand.ID, "market")
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		share, assetID, assetName = s, cand.ID, cand.Name
+		break
+	}
+	if share == nil {
+		return fmt.Sprintf("创建分享通道失败: %v", lastErr), nil
+	}
+	time.Sleep(reportGap)
+	if err := p.cfg.Upstream.ReportSkillShareAction(a, assetID, assetName, "market", share.ChannelID); err != nil {
+		return fmt.Sprintf("分享动作上报失败: %v", err), nil
+	}
+
+	// 回读（上游异步计分）。
+	t = nil
+	for i := 0; i < 2; i++ {
+		time.Sleep(claimPollGap)
+		t2, err2 := p.taskByCode(a, "skill_share")
+		if err2 != nil || t2 == nil {
+			continue
+		}
+		t = t2
+		if t.Claimable || t.Claimed || t.Current >= target {
+			break
+		}
+	}
+	if t == nil {
+		return "已创建分享链接并上报，但回读任务失败（下次重试）", nil
+	}
+	if t.Claimed {
+		return "本轮已入账（claimed）", nil
+	}
+	if t.Current < target {
+		return "已创建分享链接并上报，但进度未点亮（下次重试）", nil
+	}
+	credit, energy, err := p.cfg.Upstream.ClaimReward(a, "skill_share")
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("任务点亮并领取奖励（+%dc +%de）", credit, energy), nil
 }
 
 // runExpertLighthouse 完成 Expert_lighthouse（体验「腾讯轻量云」专家）。

@@ -28,11 +28,13 @@ var ErrNoEntitlement = errors.New("qoder account has no active entitlement for t
 // ErrDailyCountExceeded 账号当日用量达上限（次日重置）。
 var ErrDailyCountExceeded = errors.New("qoder billing daily count exceeded")
 
+// ErrInvalidModel 上游不支持该模型（不可换号重试，直接 400）。
+var ErrInvalidModel = errors.New("qoder model is not supported by the upstream")
+
 // Client 上游客户端（流式长连接不带总超时，空闲由调用方 ctx 约束）。
 type Client struct {
 	HTTP    *http.Client
 	Base    string // https://api2.qoder.sh（IDE agent 推理网关）
-	CLIBase string // https://api2-v2.qoder.sh（CLI 模型服务器，OpenAI 兼容）
 	OpenAPI string // https://openapi.qoder.sh
 	OAuth   OAuthConfig
 	// UserAgent 对话链出站 UA 覆盖（config qoder.user_agent）；空 = 渠道默认 "node"。
@@ -62,7 +64,6 @@ func NewClient() *Client {
 	return &Client{
 		HTTP:    &http.Client{Transport: tr},
 		Base:    profile.GatewayBase,
-		CLIBase: CLIBaseDefault,
 		OpenAPI: profile.OpenAPIBase,
 		OAuth:   oc,
 	}

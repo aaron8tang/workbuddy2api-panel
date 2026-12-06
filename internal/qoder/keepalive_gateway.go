@@ -17,11 +17,9 @@
 package qoder
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"os"
@@ -184,6 +182,61 @@ func (g *Gateway) KeepaliveAll() []KeepaliveResult {
 	return out
 }
 
+// credentialWatchEvery 凭证巡检间隔。dt 寿命约 30d、RefreshLead=1min，正常
+// 账号每轮 EnsureDT 都是零上游请求（惰性判据），30min 一次足够在到期前续上。
+const credentialWatchEvery = 30 * time.Minute
+
+// RefreshCredentials 只刷新凭证（不发对话）：独立巡检用，避免高频跑完整保活
+// 对话压上游。与 KeepaliveAll 共享渠道闸门，忙则本轮跳过（下轮再试）。
+func (g *Gateway) RefreshCredentials() []string {
+	if g.cfg.Pool == nil {
+		return nil
+	}
+	ok, note := g.checkin.TryAcquire(batchgate.Hold{Name: "凭证巡检"})
+	if !ok {
+		log.Printf("[qoder] 凭证巡检: 本次触发跳过（闸门互斥），%s", note)
+		return nil
+	}
+	defer g.checkin.Release()
+	var out []string
+	for _, st := range g.cfg.Pool.List() {
+		acct := g.cfg.Pool.Get(st.UID)
+		if acct == nil {
+			continue
+		}
+		cr, _ := acct.Data.(*Cred)
+		if cr == nil {
+			continue
+		}
+		// 刷新成功时 Cred.Refresh 已自行落盘（persistRotated），此处无需再 Save。
+		if err := cr.EnsureDT(g.cfg.Upstream.OAuth, newHTTPClient()); err != nil {
+			out = append(out, st.UID+": 续期失败 "+err.Error())
+			log.Printf("[qoder] 凭证巡检 %s 续期失败: %v", st.UID, err)
+		}
+	}
+	return out
+}
+
+// StartCredentialWatch 独立凭证巡检循环。每日保活只有一个时点（默认 22:00），
+// 进程重启跨过该时点、或闸门被其他批量任务长占，都会让当天保活整体丢失；
+// refresh token 一次性轮换且寿命有限，漏一天就可能判死。这里按分钟级兜底，
+// 健康账号零额外请求。
+func (g *Gateway) StartCredentialWatch(stop <-chan struct{}) {
+	go func() {
+		timer := time.NewTimer(credentialWatchEvery + stagger.FireJitter())
+		defer timer.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-timer.C:
+				g.RefreshCredentials()
+				timer.Reset(credentialWatchEvery + stagger.FireJitter())
+			}
+		}
+	}()
+}
+
 // KeepaliveOne 单账号立即保活（面板每账号按钮）。与批量共享闸门。
 func (g *Gateway) KeepaliveOne(uid string) (KeepaliveResult, bool) {
 	if g.cfg.Pool == nil || g.cfg.Pool.Get(uid) == nil {
@@ -226,7 +279,7 @@ func (g *Gateway) keepaliveAccount(uid string) KeepaliveResult {
 		return res
 	}
 	before, beforeErr := g.fetchSeatActivity(cr)
-	model, err := g.keepaliveChat(cr)
+	model, err := g.keepaliveChat(acct, cr)
 	res.Model = model
 	if err != nil {
 		res.Msg = "对话失败：" + err.Error()
@@ -304,76 +357,55 @@ func (g *Gateway) fetchSeatActivity(cr *Cred) (*seatActivity, error) {
 	return &sa, nil
 }
 
-// keepaliveChat 发一次完整的真实对话（CLI 推理面，无需 COSY 签名）。
-// 逐个尝试模型候选，把 SSE 流完整读到 [DONE] 才算成功；返回实际命中的模型 key。
-func (g *Gateway) keepaliveChat(cr *Cred) (string, error) {
-	c := g.cfg.Upstream
-	if c == nil {
+// keepaliveChat 发一次完整的真实对话（IDE agent 推理面，COSY 签名）。
+// 逐个尝试模型候选，把 SSE 流完整读到结束才算成功；返回实际命中的模型 key。
+//
+// 2026-11-23 起 CLI 模型面主机 api2-v2.qoder.sh 已被上游下线（NXDOMAIN），
+// 保活与聊天统一走 api2.qoder.sh 的 agent_chat_generation。
+func (g *Gateway) keepaliveChat(acct *cosy.Account, cr *Cred) (string, error) {
+	if g.cfg.Upstream == nil {
 		return "", fmt.Errorf("no upstream client")
 	}
-	client := c.HTTP
-	if client == nil {
-		client = &http.Client{Timeout: 90 * time.Second}
-	}
-	base := firstNonEmpty(c.CLIBase, CLIBaseDefault)
-	rawURL := strings.TrimRight(base, "/") + cliChatPath
 	var lastErr error
 	for _, key := range g.keepaliveModelKeys() {
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-		reqID := cosy.UUID()
-		body, err := json.Marshal(cliChatRequest{
-			Model:     key,
+		opts := ChatOptions{
 			Messages:  []map[string]any{{"role": "user", "content": "hi"}},
-			Stream:    true,
-			MaxTokens: 1,
-		})
-		if err != nil {
-			cancel()
-			return "", err
+			MaxTokens: 16,
+			Model:     modelEntry{Key: key, DisplayName: key},
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, rawURL, bytes.NewReader(body))
-		if err != nil {
-			cancel()
-			return "", err
-		}
-		req.Header.Set("Authorization", "Bearer "+cr.DT)
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "text/event-stream")
-		req.Header.Set("X-Request-ID", reqID)
-		req.Header.Set("X-Session-ID", conversationSessionID(cr.UID, reqID))
-		req.Header.Set("User-Agent", firstNonEmpty(c.UserAgent, "Qoder"))
-		resp, err := client.Do(req)
+		rc, err := g.cfg.Upstream.ChatForward(ctx, acct, cr, opts)
 		if err != nil {
 			cancel()
 			lastErr = fmt.Errorf("model %s: %w", key, err)
 			continue
 		}
-		if resp.StatusCode >= 400 {
-			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
-			resp.Body.Close()
-			cancel()
-			lastErr = fmt.Errorf("model %s: %w", key, classifyQoder(resp.StatusCode, raw))
-			continue
-		}
 		// 必须读完整流：上游在流未走完时可能不记一次完整使用。
-		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
-		resp.Body.Close()
+		// 流内错误帧（invalid_model_error 等）不代表成功，需换下一个候选。
+		got := false
+		var streamErr *cosy.InStreamError
+		perr := cosy.ParseNestedSSE(rc, func(chunk map[string]any) error {
+			if ie, ok := cosy.ErrFrameOf(chunk); ok {
+				if streamErr == nil {
+					streamErr = ie
+				}
+				return nil
+			}
+			got = true
+			return nil
+		}, nil)
+		rc.Close()
 		cancel()
-		if readErr != nil {
-			lastErr = fmt.Errorf("model %s: read stream: %w", key, readErr)
+		if perr != nil {
+			lastErr = fmt.Errorf("model %s: read stream: %w", key, perr)
 			continue
 		}
-		text := string(raw)
-		if strings.Contains(text, "event: error") ||
-			strings.Contains(text, "invalid_model_error") ||
-			strings.Contains(text, "model_not_found") ||
-			strings.Contains(text, "All models failed") ||
-			strings.Contains(text, "All backends failed") {
-			lastErr = fmt.Errorf("model %s: %s", key, firstLine(truncateForLog(raw)))
+		if streamErr != nil {
+			lastErr = fmt.Errorf("model %s: %w", key, streamErr)
 			continue
 		}
-		if !strings.Contains(text, `"choices"`) && !strings.Contains(text, "[DONE]") {
-			lastErr = fmt.Errorf("model %s: no choices in stream", key)
+		if !got {
+			lastErr = fmt.Errorf("model %s: no content frame in stream", key)
 			continue
 		}
 		return key, nil
@@ -396,8 +428,8 @@ func (g *Gateway) keepaliveModelKeys() []string {
 		seen[k] = true
 		out = append(out, k)
 	}
-	if k, err := CLIModelKey(modelEntry{Key: g.cfg.DefaultModel, DisplayName: g.cfg.DefaultModel}); err == nil {
-		add(k)
+	if m, ok := g.resolveModelEntry(g.cfg.DefaultModel); ok {
+		add(m.Key)
 	}
 	for _, k := range keepaliveModels {
 		add(k)

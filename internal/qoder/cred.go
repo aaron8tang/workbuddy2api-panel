@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -63,6 +64,11 @@ type Cred struct {
 	LastCheckinMsg string
 	Balance        *Balance
 	BalanceAt      time.Time
+
+	// authDir 凭证目录（不落盘）：由 LoadFile/导入/登录时注入，供 Refresh 在
+	// 上游轮换 refresh token 后立即落盘——轮换是一次性的，旧值随即作废，
+	// 不落盘则进程重启后读回死 token，账号被判「凭证已过期」。
+	authDir string
 
 	mu sync.Mutex
 }
@@ -253,7 +259,33 @@ func LoadFile(path string) (*Cred, error) {
 	if err != nil {
 		return nil, err
 	}
-	return ParseCred(raw, path)
+	c, err := ParseCred(raw, path)
+	if err != nil {
+		return nil, err
+	}
+	c.attachAuthDir(filepath.Dir(path))
+	return c, nil
+}
+
+// attachAuthDir 注入凭证目录（Refresh 轮换后据此落盘）。
+func (c *Cred) attachAuthDir(dir string) {
+	c.mu.Lock()
+	c.authDir = dir
+	c.mu.Unlock()
+}
+
+// persistRotated 轮换后落盘（调用方须持有 c.mu）。
+// 上游 refresh 会作废旧 refresh token，落盘失败意味着重启即丢账号，必须记日志。
+func (c *Cred) persistRotated() {
+	dir := c.authDir
+	if dir == "" {
+		return
+	}
+	if err := c.Save(dir); err != nil {
+		log.Printf("[qoder] %s: 续期后落盘失败（refresh token 已轮换，重启将失效）: %v", c.UID, err)
+		return
+	}
+	log.Printf("[qoder] %s: 凭证已轮换并落盘", c.UID)
 }
 
 // LoadDir 扫描目录下 qoder-*.json，跳过解析失败的。
@@ -474,6 +506,7 @@ func (c *Cred) Refresh(oc OAuthConfig, cl *httpClient) error {
 	c.DTExpiry = parseExpiry(payload.ExpiresAt, payload.ExpiresIn, now)
 	c.DRTExpiry = parseExpiry(payload.RefreshExpiresAt, payload.RefreshExpiresIn, now)
 	c.RuntimeKey, c.RuntimeInfo = "", "" // 重派生
+	c.persistRotated()                   // 轮换后的 DRT 必须立即落盘，否则重启即失效
 	return nil
 }
 

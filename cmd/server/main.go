@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/linguo2625469/workbuddy2api-panel/internal/aiwork"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/apichan"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/autoclaw"
@@ -63,6 +64,7 @@ func buildChannelCheckinHooks(cfg *Config,
 	codeartsGw *codearts.Gateway,
 	officeaceGw *officeace.Gateway,
 	autoclawGw *autoclaw.Gateway,
+	aiworkGw *aiwork.Gateway,
 ) []scheduler.ChannelCheckinHook {
 	if !cfg.channelCheckinEnabled() {
 		return nil
@@ -104,6 +106,10 @@ func buildChannelCheckinHooks(cfg *Config,
 	// autoclaw：签到 + 活动福利触发（user-info 是唯一入账动作）。
 	if autoclawGw != nil {
 		add("autoclaw", autoclawGw.CheckinLogLines)
+	}
+	// aiwork：活动签到（控制面 access token 缺失时逐号跳过并记一行）。
+	if aiworkGw != nil {
+		add("aiwork", aiworkGw.CheckinLogLines)
 	}
 	if len(hooks) > 0 {
 		names := make([]string, 0, len(hooks))
@@ -323,6 +329,7 @@ func main() {
 	var doubaoGw *doubao.Gateway
 	var officeaceGw *officeace.Gateway
 	var autoclawGw *autoclaw.Gateway
+	var aiworkGw *aiwork.Gateway
 	if cfg.Qoder.Enabled {
 		dir := cfg.Qoder.AuthDir
 		if dir == "" {
@@ -541,6 +548,37 @@ func main() {
 		}
 	}
 
+	// ---------------------------------------------------------------------------
+	// AiWork 渠道：独立凭证目录 aiwork-*.json（sk 为主，access/refresh token 可缺省），
+	// 主路由按 "aiwork:" 前缀分发。Enabled=false 或无账号时不参与服务（零回归）。
+	// ---------------------------------------------------------------------------
+	if cfg.AiWork.Enabled {
+		dir := cfg.AiWork.AuthDir
+		if dir == "" {
+			dir = cfg.AuthDir
+		}
+		state := cfg.AiWork.StateFile
+		if state == "" {
+			state = stateSibling(cfg.StateFile, "aiwork_state.json")
+		}
+		aiworkGw = aiwork.New(aiwork.Config{
+			Pool:         aiwork.NewPool(state),
+			AuthDir:      dir,
+			StateFile:    state,
+			MaxRotate:    cfg.AiWork.MaxRotate,
+			SoftCooldown: cfg.HWDurs.AiWorkSoft,
+			ErrThreshold: cfg.AiWork.ErrThreshold,
+			ErrCooldown:  cfg.HWDurs.AiWorkErr,
+			DefaultModel: cfg.AiWork.DefaultModel,
+			UserAgent:    cfg.AiWork.UserAgent,
+		})
+		if !aiworkGw.HasAccounts() {
+			log.Printf("[aiwork] 渠道已启用但暂无账号（%s 下无 aiwork-*.json）：面板导入后即生效", dir)
+		} else {
+			log.Printf("[aiwork] 渠道已启用：%d 个账号（模型以 aiwork: 前缀暴露）", len(aiworkGw.Pool().List()))
+		}
+	}
+
 	sch := scheduler.New(scheduler.Config{
 		Pool:           p,
 		Upstream:       up,
@@ -677,6 +715,8 @@ func main() {
 		Doubao: doubaoGw,
 		// AutoClaw 门面（nil = 渠道关闭）。
 		AutoClaw: autoclawGw,
+		// AiWork 门面（nil = 渠道关闭）。
+		AiWork: aiworkGw,
 		// API 渠道注册表（nil 不可能——恒非 nil，空清单 = 无候选）。
 		APIChan: apiReg,
 		// 模型上限探测数据（scripts/probe_max_tokens.py --panel-out 写入）：
@@ -733,6 +773,8 @@ func main() {
 		Doubao: doubaoGw,
 		// AutoClaw 门面（nil = 渠道关闭：前缀恒 404，零回归）。
 		AutoClaw: autoclawGw,
+		// AiWork 门面（nil = 渠道关闭：前缀恒 404，零回归）。
+		AiWork: aiworkGw,
 		// API 渠道注册表（"api:" 前缀分发；空清单 = 前缀 404）。
 		APIChan: apiReg,
 	})
@@ -751,19 +793,46 @@ func main() {
 
 	// 渠道自动签到：把各渠道的每日动作挂到主签到时点上一起跑（网关 nil = 渠道关闭
 	// = 不挂；schedule.channel_checkin.enabled=false 或渠道在 exclude 名单里也跳过）。
-	sch.SetChannelCheckinHooks(buildChannelCheckinHooks(cfg, traeSched, qoderGw, qodercnGw, qwenworkGw, codeartsGw, officeaceGw, autoclawGw))
+	sch.SetChannelCheckinHooks(buildChannelCheckinHooks(cfg, traeSched, qoderGw, qodercnGw, qwenworkGw, codeartsGw, officeaceGw, autoclawGw, aiworkGw))
 	// qoder 余额端点（/sash/api/v2/me/usage）随主池余额刷新一并回查。
 	balanceHooks := []scheduler.ChannelCheckinHook{}
+	// 渠道保活钩子：主池 token 保活时点（schedule.keepalive_hours，默认每天 22:00）
+	// 把渠道账号一起带上。定时与面板「全部保活」两条入口都经 doKeepalive，
+	// 渠道级闸门保证不与签到并发。
+	keepaliveHooks := []scheduler.ChannelCheckinHook{}
 	if qoderGw != nil {
 		balanceHooks = append(balanceHooks, scheduler.ChannelCheckinHook{Name: "qoder", Run: qoderGw.RefreshBalances})
-		// 系统保活时点（schedule.keepalive_hours，默认每天 22:00）把 Qoder 账号
-		// 一起带上：每个账号发一次真实对话累加服务端连续活跃天数。定时与面板
-		// 「全部保活」两条入口都经 doKeepalive，渠道级闸门保证不与签到并发。
-		sch.SetChannelKeepaliveHooks([]scheduler.ChannelCheckinHook{{Name: "qoder", Run: qoderGw.KeepaliveLogLines}})
+		// Qoder：每个账号发一次真实对话累加服务端连续活跃天数。
+		keepaliveHooks = append(keepaliveHooks, scheduler.ChannelCheckinHook{Name: "qoder", Run: qoderGw.KeepaliveLogLines})
+	}
+	// codearts / officeace：临时 AK/SK 约 2~24h + refresh token 一次性轮换。
+	// 只靠每日签到顺带续期会漏掉短寿命 refresh token（实测上游会签发 13 分钟的
+	// RT，隔天再续必然 STS5.1806 refresh code has expired），所以两者另有独立
+	// 高频巡检（StartKeepalive，见下），这里只额外挂一个保活时点。
+	if codeartsGw != nil {
+		keepaliveHooks = append(keepaliveHooks, scheduler.ChannelCheckinHook{Name: "codearts", Run: codeartsGw.KeepaliveLogLines})
+	}
+	if officeaceGw != nil {
+		keepaliveHooks = append(keepaliveHooks, scheduler.ChannelCheckinHook{Name: "officeace", Run: officeaceGw.KeepaliveLogLines})
+	}
+	// qodercn / qwenwork：设备凭证（dt/drt）。EnsureDT 是惰性判据——dt 未进
+	// 续期窗口时零请求，所以挂上来没有额外上游压力，却能在 dt 真临期时及时续。
+	if qodercnGw != nil {
+		keepaliveHooks = append(keepaliveHooks, scheduler.ChannelCheckinHook{Name: "qodercn", Run: qodercnGw.KeepaliveLogLines})
+	}
+	if qwenworkGw != nil {
+		keepaliveHooks = append(keepaliveHooks, scheduler.ChannelCheckinHook{Name: "qwenwork", Run: qwenworkGw.KeepaliveLogLines})
+	}
+	if len(keepaliveHooks) > 0 {
+		sch.SetChannelKeepaliveHooks(keepaliveHooks)
 	}
 	// loomy 积分端点（/api/v1/points/records）随主池余额刷新一并回查。
 	if loomyGw != nil {
 		balanceHooks = append(balanceHooks, scheduler.ChannelCheckinHook{Name: "loomy", Run: loomyGw.RefreshBalances})
+	}
+	// aiwork 额度（/api/v1/user/usage-summary）随主池余额刷新一并回查。
+	if aiworkGw != nil {
+		balanceHooks = append(balanceHooks, scheduler.ChannelCheckinHook{Name: "aiwork", Run: aiworkGw.RefreshBalances})
 	}
 	if len(balanceHooks) > 0 {
 		sch.SetChannelBalanceHooks(balanceHooks)
@@ -781,6 +850,29 @@ func main() {
 		go traeSched.CreditsLoop(ctx)
 	}
 	sch.StartBalanceRefresh(ctx, cfg.BalanceRefreshInterval)
+	// 华为云两渠道的独立凭证巡检：临时 AK/SK 只有 2~24h 寿命，refresh token 还是
+	// 一次性轮换且上游可能签发短寿命 RT——每日签到一两个时点根本撑不住，必须
+	// 自己按分钟级巡检（判定在渠道内：STS 进 RefreshLead 或 RT 剩余 < 20min 才续，
+	// 健康账号一天也就一次，不会额外压上游）。
+	if codeartsGw != nil {
+		codeartsGw.StartKeepalive(ctx.Done())
+	}
+	if officeaceGw != nil {
+		officeaceGw.StartKeepalive(ctx.Done())
+	}
+	// qoder / qodercn / qwenwork 的凭证巡检：设备 token 寿命有限且 refresh token
+	// 一次性轮换，只靠每日 22:00 一个保活时点太脆——进程重启跨过时点、或闸门
+	// 被签到/余额等批量任务长占，当天保活就整体丢失，账号随即判死。改为独立
+	// 分钟级巡检兜底（EnsureDT 惰性判据，健康账号零上游请求）。
+	if qoderGw != nil {
+		qoderGw.StartCredentialWatch(ctx.Done())
+	}
+	if qodercnGw != nil {
+		qodercnGw.StartCredentialWatch(ctx.Done())
+	}
+	if qwenworkGw != nil {
+		qwenworkGw.StartCredentialWatch(ctx.Done())
+	}
 	// 启动预热三件套——倍率目录 → 权威余额 → 积分包明细，同一条 goroutine
 	// **严格串行**（风控铁律：同渠道多账号绝不并发打上游，宁可余额数值暂不
 	// 准确；2026-10-23 批量吊销事故口径）。倍率目录只有 2 个请求且是积分保底
@@ -1065,9 +1157,12 @@ func restartRequiredFields(c *Config) []string {
 	out = append(out, "autoclaw.enabled", "autoclaw.auth_dir", "autoclaw.max_rotate",
 		"autoclaw.soft_cooldown", "autoclaw.err_threshold", "autoclaw.err_cooldown",
 		"autoclaw.user_agent")
+	// AiWork 同 COSY 口径：池/网关都是装配期对象，改动需重启。
+	out = append(out, "aiwork.enabled", "aiwork.auth_dir", "aiwork.state_file",
+		"aiwork.max_rotate", "aiwork.soft_cooldown", "aiwork.err_threshold",
+		"aiwork.err_cooldown", "aiwork.default_model", "aiwork.user_agent")
 	// 渠道自动签到钩子是装配期挂载的（网关对象在启动时注入 scheduler），改动需重启。
-	out = append(out, "schedule.channel_checkin.enabled", "schedule.channel_checkin.exclude")
-	// 跨渠道失败转移配置同样是装配期注入 handler 的（SetFailover），改动需重启。
+	out = append(out, "schedule.channel_checkin.enabled", "schedule.channel_checkin.exclude")	// 跨渠道失败转移配置同样是装配期注入 handler 的（SetFailover），改动需重启。
 	out = append(out, "failover.enabled", "failover.exclude",
 		"failover.channel_fails", "failover.max_channels", "failover.skip_on_credit")
 	return out

@@ -421,7 +421,9 @@ func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request, bareMo
 			ReasoningEffort:   effort,
 			Model:             entry,
 		}
-		rc, err := g.cfg.Upstream.ChatForwardCLI(r.Context(), cr, opts)
+		// 走 IDE agent 面（COSY 签名，api2.qoder.sh）。原 CLI 模型面主机
+		// api2-v2.qoder.sh 已被上游下线（NXDOMAIN），CLI 面整体不可用。
+		rc, err := g.cfg.Upstream.ChatForward(r.Context(), acct, cr, opts)
 		if err != nil {
 			lastErr = err
 			if errors.Is(err, ErrInvalidModel) {
@@ -431,7 +433,28 @@ func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request, bareMo
 			g.noteChatError(acct.UID, err)
 			continue
 		}
+		displayName := firstNonEmpty(entry.DisplayName, entry.Key)
 		if req.Stream {
+			// 首包门：拿到第一个内容帧前不写响应头。上游把容量/路由类拒绝放在
+			// HTTP 200 的流内错误帧里（10605 队列满、4028 拒收等），不设门就只能
+			// 把 200 连同错误帧透传给客户端，白白扔掉换号机会。
+			verdict, pre, rest, ie, herr := cosy.PrefetchNestedSSE(rc)
+			if verdict != cosy.HeadAnswered {
+				rc.Close()
+				if herr != nil {
+					lastErr = herr
+					g.cfg.Pool.NoteError(acct.UID, g.cfg.ErrThreshold, g.cfg.ErrCooldown)
+					continue
+				}
+				if ie != nil {
+					lastErr = ie
+					g.noteChatError(acct.UID, ie)
+					continue
+				}
+				lastErr = fmt.Errorf("upstream stream ended with no content")
+				g.cfg.Pool.NoteError(acct.UID, g.cfg.ErrThreshold, g.cfg.ErrCooldown)
+				continue
+			}
 			writeSSEHeaders(w)
 			fl, _ := w.(http.Flusher)
 			flush := func() {
@@ -439,7 +462,7 @@ func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request, bareMo
 					fl.Flush()
 				}
 			}
-			serr := StreamCLI(w, rc, flush)
+			serr := cosy.StreamAsOpenAIPrefixed(w, pre, rest, displayName, flush)
 			rc.Close()
 			if serr != nil {
 				log.Printf("qoder_chat uid=%s model=%s: stream error: %v", acct.UID, entry.Key, serr)
@@ -450,7 +473,7 @@ func (g *Gateway) ChatCompletions(w http.ResponseWriter, r *http.Request, bareMo
 			}
 			return
 		}
-		resp, aerr := AggregateCLI(rc, entry.DisplayName)
+		resp, aerr := cosy.AggregateNested(rc, displayName)
 		rc.Close()
 		if aerr != nil {
 			log.Printf("qoder_chat uid=%s model=%s: aggregate error: %v", acct.UID, entry.Key, aerr)
@@ -653,6 +676,7 @@ func (g *Gateway) ImportHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cr.completeFingerprint()
+	cr.attachAuthDir(g.cfg.AuthDir)
 	_, _, derr := cr.EnsureRuntime()
 	if derr != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "runtime_derive_failed", derr.Error())
@@ -836,6 +860,7 @@ func (g *Gateway) LoginResultHandler(w http.ResponseWriter, r *http.Request) {
 		p.Apply(cr)
 	}
 	cr.completeFingerprint()
+	cr.attachAuthDir(g.cfg.AuthDir)
 	if _, _, derr := cr.EnsureRuntime(); derr != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "error", "error": "runtime derive: " + derr.Error()})
 		return

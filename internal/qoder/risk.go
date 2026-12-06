@@ -251,6 +251,9 @@ func runUMID(exe string, env int, uid string) (*RiskIdentity, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, exe, strconv.Itoa(env), "--account-stdin")
+	// runtime-info.exe 是控制台子系统程序：不抑制的话每次调用都会在桌面上
+	// 弹出一个可见的 cmd 窗口（umidagent 每 30 分钟批量刷新时尤其明显）。
+	hideConsoleWindow(cmd)
 	cmd.Stdin = strings.NewReader(`{"account":` + strconv.Quote(uid) + `}`)
 	raw, err := cmd.Output()
 	if err != nil {

@@ -204,3 +204,53 @@ func (c *Client) ReportChatActivityModel(a *auth.Auth, conversationID, requestID
 	_, err = c.billingJSON(a, http.MethodPost, reportPath, json.RawMessage(raw))
 	return err
 }
+
+// skillShareEvent 「分享技能给好友」任务的判据事件形状（实测：官方技能详情页
+// 点「复制链接」后客户端上报的埋点）。userId 必填，缺失则 200 静默丢弃。
+type skillShareEvent struct {
+	EventCode   string `json:"eventCode"`
+	Timestamp   int64  `json:"timestamp"`
+	ReportDelay int    `json:"reportDelay"`
+	SkillID     string `json:"skillId"`
+	SkillName   string `json:"skillName"`
+	SkillType   string `json:"skillType"`
+	Action      string `json:"action"`
+	PanelAction string `json:"panelAction"`
+	PanelType   string `json:"panelType"`
+	IsSuccess   bool   `json:"isSuccessful"`
+	Cost        int    `json:"cost"`
+	ID          string `json:"id"`
+	ActionAt    int64  `json:"actionAt"`
+	UserID      string `json:"userId"`
+}
+
+// ReportSkillShareAction 上报「已分享技能」埋点（skill_share_channel_action）。
+// channelID 为 CreateSkillShareChannel 返回的通道 id（事件 id 字段），必填。
+func (c *Client) ReportSkillShareAction(a *auth.Auth, skillID, skillName, skillType, channelID string) error {
+	if skillType == "" {
+		skillType = "market"
+	}
+	now := time.Now().UnixMilli()
+	ev := skillShareEvent{
+		EventCode:   "skill_share_channel_action",
+		Timestamp:   now,
+		ReportDelay: 0,
+		SkillID:     skillID,
+		SkillName:   skillName,
+		SkillType:   skillType,
+		Action:      "link",
+		PanelAction: "success",
+		PanelType:   "clipboard",
+		IsSuccess:   true,
+		Cost:        0,
+		ID:          channelID,
+		ActionAt:    now,
+		UserID:      a.UID,
+	}
+	raw, err := json.Marshal([]skillShareEvent{ev})
+	if err != nil {
+		return err
+	}
+	_, err = c.billingJSON(a, http.MethodPost, reportPath, json.RawMessage(raw))
+	return err
+}

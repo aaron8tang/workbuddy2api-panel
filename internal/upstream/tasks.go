@@ -17,9 +17,11 @@ package upstream
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 )
@@ -29,6 +31,22 @@ const (
 	tasksListPath   = "/v2/activity/growth/tasks"
 	tasksAcceptPath = "/v2/activity/growth/tasks/accept"
 )
+
+// open 平台（资产协作）路径与默认 base。技能分享（C2C 分享通道）只在 open 域提供，
+// 与 chat/billing/web 三域不同源；global 无对应可用域名（open.workbuddy.ai 实测
+// DNS 不可达），故不按 realm 分叉。
+const (
+	skillShareChannelPath = "/api/v2/open-platform/asset-shares/c2c/channels"
+	defaultOpenBaseCN     = "https://open.workbuddy.cn"
+)
+
+// openBase 生效的 open 平台 base：Client.OpenBaseCN 非空取之，否则内置默认。
+func (c *Client) openBase() string {
+	if c != nil && c.OpenBaseCN != "" {
+		return c.OpenBaseCN
+	}
+	return defaultOpenBaseCN
+}
 
 // mpPlatform 小程序口径头值：小程序限定任务（Sequential_Tasks_1 / school_season）
 // 的列表下发、accept、claim 全链路要求 X-Client-Platform: miniprogram。
@@ -269,4 +287,85 @@ func (c *Client) ClaimReward(a *auth.Auth, taskCode string) (credit, energy int6
 		return 0, 0, nil // 幂等：重复领取不算错误，但无新增奖励
 	}
 	return resp.Credit, resp.Energy, nil
+}
+
+// SkillShare 技能分享通道创建结果。
+type SkillShare struct {
+	ChannelID string // 分享通道 id（埋点事件的 id 字段，必填）
+	ShareCode string
+	ShareURL  string // 分享链接（ways[0].resource_ref）
+}
+
+// CreateSkillShareChannel 创建技能 C2C 分享通道（官方「分享技能给好友」背后的接口）。
+//
+// 端点（实测）：POST https://open.workbuddy.cn/api/v2/open-platform/asset-shares/c2c/channels
+// body：{asset_kind:"skill", asset_source:"market"|"custom",
+//        asset_ref:"{\"asset_id\":\"skill_xxx\"}", ways:["link"]}
+// 头：Bearer + X-User-Id（最小集即可成功，无需 X-Domain/X-Product）。
+//
+// asset_id 会被上游校验真实性：不存在的 id 返回 code 100004「该资产暂不支持分享」，
+// 空 id 返回 code 100001「请求参数不合法」——故必须用真实市场技能 id。
+func (c *Client) CreateSkillShareChannel(a *auth.Auth, assetID, assetSource string) (*SkillShare, error) {
+	if assetSource == "" {
+		assetSource = "market"
+	}
+	assetRef, err := json.Marshal(map[string]string{"asset_id": assetID})
+	if err != nil {
+		return nil, err
+	}
+	body := map[string]any{
+		"asset_kind":   "skill",
+		"asset_source": assetSource,
+		"asset_ref":    string(assetRef),
+		"ways":         []string{"link"},
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequest(http.MethodPost, c.openBase()+skillShareChannelPath, bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+	req.Header.Set("Origin", "https://www.workbuddy.cn")
+	req.Header.Set("Referer", "https://www.workbuddy.cn/")
+	if ua := c.userAgent(a); ua != "" {
+		req.Header.Set("User-Agent", ua)
+	}
+	if a.UID != "" {
+		req.Header.Set("X-User-Id", a.UID)
+	}
+
+	data, err := c.doJSON(req)
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		ChannelID json.RawMessage `json:"channel_id"`
+		ShareCode string          `json:"share_code"`
+		Ways      []struct {
+			ResourceRef string `json:"resource_ref"`
+		} `json:"ways"`
+	}
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return nil, err
+	}
+	out := &SkillShare{ShareCode: resp.ShareCode}
+	// channel_id 上游是字符串形态，但兼容数字（避免上游改型导致静默空值）。
+	if len(resp.ChannelID) > 0 {
+		s := strings.Trim(strings.TrimSpace(string(resp.ChannelID)), `"`)
+		if s != "null" {
+			out.ChannelID = s
+		}
+	}
+	if len(resp.Ways) > 0 {
+		out.ShareURL = resp.Ways[0].ResourceRef
+	}
+	if out.ChannelID == "" {
+		return nil, errors.New("分享通道响应缺少 channel_id")
+	}
+	return out, nil
 }

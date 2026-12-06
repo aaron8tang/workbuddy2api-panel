@@ -73,6 +73,10 @@ type Cred struct {
 	refreshBlockedUntil time.Time
 	refreshWarnLogged   bool
 
+	// authDir 凭证目录（不落盘）：LoadFile/导入/登录时注入，供 refresh 轮换
+	// refresh token 后立即落盘——旧 RT 轮换即作废，不落盘则重启后账号判死。
+	authDir string
+
 	mu sync.Mutex
 }
 
@@ -275,7 +279,31 @@ func LoadFile(path string) (*Cred, error) {
 	if err != nil {
 		return nil, err
 	}
-	return ParseCred(raw, path)
+	c, err := ParseCred(raw, path)
+	if err != nil {
+		return nil, err
+	}
+	c.attachAuthDir(filepath.Dir(path))
+	return c, nil
+}
+
+// attachAuthDir 注入凭证目录（refresh 轮换后据此落盘）。
+func (c *Cred) attachAuthDir(dir string) {
+	c.mu.Lock()
+	c.authDir = dir
+	c.mu.Unlock()
+}
+
+// persistRotated 轮换后落盘（调用方不得持有 c.mu——Save 内部会加锁）。
+func (c *Cred) persistRotated(dir string) {
+	if dir == "" {
+		return
+	}
+	if err := c.Save(dir); err != nil {
+		log.Printf("[qwenwork] %s: 续期后落盘失败（refresh token 已轮换，重启将失效）: %v", c.UID, err)
+		return
+	}
+	log.Printf("[qwenwork] %s: 设备凭证已续期并落盘", c.UID)
 }
 
 // LoadDir 扫描目录下 qwenwork-*.json，跳过解析失败的。
@@ -427,6 +455,8 @@ func (c *Cred) EnsureDT(base string) error {
 	c.RuntimeKey, c.RuntimeInfo = "", "" // 重派生
 	c.refreshBlockedUntil = time.Time{}   // refresh 恢复可用：清退避窗口
 	c.refreshWarnLogged = false
+	dir := c.authDir
 	c.mu.Unlock()
+	c.persistRotated(dir) // 轮换后的 RT 必须立即落盘，否则重启即失效
 	return nil
 }

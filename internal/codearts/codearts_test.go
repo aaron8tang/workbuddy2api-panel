@@ -1,9 +1,54 @@
 package codearts
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"testing"
+	"time"
 )
+
+// fakeJWT 拼一个只有 payload 有意义的 JWT（只需 header.payload.signature 三段）。
+func fakeJWT(t *testing.T, iat, exp int64) string {
+	t.Helper()
+	payload, err := json.Marshal(map[string]any{"iat": iat, "exp": exp})
+	if err != nil {
+		t.Fatalf("marshal claims: %v", err)
+	}
+	return "eyJhbGciOiJub25lIn0." + base64.RawURLEncoding.EncodeToString(payload) + ".sig"
+}
+
+// TestNeedsRelogin 面板「需重新登录」判据：缺 RT / RT 已过期才算死号，
+// 健康账号不能被误标（否则面板会把可用号显示成不可用）。
+func TestNeedsRelogin(t *testing.T) {
+	now := time.Now()
+	verifier := &OAuthContext{PkcePair: PkcePair{CodeVerifier: "v"}}
+
+	// 健康：RT 还有 2 小时。
+	healthy := &Credential{
+		RefreshToken: fakeJWT(t, now.Unix(), now.Add(2*time.Hour).Unix()),
+		OAuthContext: verifier,
+	}
+	if need, reason := healthy.NeedsRelogin(now); need {
+		t.Fatalf("健康账号被误标需重新登录：%s", reason)
+	}
+
+	// 死号：RT 已过期（上游 STS5.1806 场景）。
+	dead := &Credential{
+		RefreshToken: fakeJWT(t, now.Add(-3*time.Hour).Unix(), now.Add(-time.Hour).Unix()),
+		OAuthContext: verifier,
+	}
+	if need, _ := dead.NeedsRelogin(now); !need {
+		t.Fatal("RT 已过期应标需重新登录")
+	}
+
+	// 死号：缺 OAuth 上下文（无法续期）。
+	noVerifier := &Credential{
+		RefreshToken: fakeJWT(t, now.Unix(), now.Add(2*time.Hour).Unix()),
+	}
+	if need, _ := noVerifier.NeedsRelogin(now); !need {
+		t.Fatal("缺 OAuth 上下文应标需重新登录")
+	}
+}
 
 func TestPrepareBodyThinkingOffDropped(t *testing.T) {
 	body := map[string]any{

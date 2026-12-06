@@ -752,6 +752,24 @@ func (s *Scheduler) RunKeepaliveNow() {
 	s.doKeepalive()
 }
 
+// RunKeepaliveNowAsync 面板手动入口的异步形态：同步抢闸门并立即返回结果，
+// 抢到则在后台执行（账号间错峰可能跑几十秒，不能挂住 HTTP 请求）。
+// ok=false 表示闸门被别的批量占用，本次**没有**执行；note 是占用方说明
+// （「批量任务执行中（正在执行「积分包刷新」）」），面板据此回 409 并原样透出——
+// 而不是先回 started=true 再静默跳过（用户点了以为跑了，实际一次上游都没打）。
+func (s *Scheduler) RunKeepaliveNowAsync() (ok bool, note string) {
+	ok, note = s.batch.TryAcquire(batchgate.Hold{Name: "手动保活", Checkin: false})
+	if !ok {
+		log.Printf("scheduler: 手动保活 本轮跳过（闸门互斥），%s", note)
+		return false, note
+	}
+	go func() {
+		defer s.batch.Release()
+		s.doKeepalive()
+	}()
+	return true, ""
+}
+
 // doKeepalive 保活遍历本体（调用方必须已持有 batch 闸门）。
 func (s *Scheduler) doKeepalive() {
 	includeDisabled := s.includeDisabledInTasks()

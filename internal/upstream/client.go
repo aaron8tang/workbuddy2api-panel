@@ -777,6 +777,9 @@ type Client struct {
 	// WebBaseCN 官网（workbuddy.cn）域：部分「任务领奖」类接口只在此域提供
 	// （Web 成长中心用；CLI 域 copilot.tencent.com 的同名路径返回 400）。
 	WebBaseCN string
+	// OpenBaseCN open 平台域（open.workbuddy.cn）：资产协作类接口（如技能 C2C
+	// 分享通道）只在此域提供。空 = 缺省默认 https://open.workbuddy.cn。
+	OpenBaseCN string
 
 	// ChatBaseGlobal / BillingBaseGlobal 国际版（global realm）上游 base。
 	// 空 = 缺省默认 https://www.workbuddy.ai（D5）。

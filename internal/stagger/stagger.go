@@ -53,6 +53,14 @@ var (
 // 发起批量请求」的机器人指纹。挂在定时触发分支，手动入口不走此档。
 var fireJitterMax = 5 * time.Minute
 
+// 凭证续期档：token 刷新是单请求的凭据动作，不是账号活跃写操作，且必须在
+// refresh token 寿命耗尽前尽快轮到下一个账号（短寿命 RT 实测仅 13 分钟）——
+// 分钟级错峰会把 RT 熬死。5s + 0~20s 足以避开同秒批量指纹。
+var (
+	quickBase   = 5 * time.Second
+	quickJitter = 20 * time.Second
+)
+
 // factor 测试缩放系数：0 = 全部延迟归零（TestMain 设置），1 = 生产口径。
 var factor = 1.0
 
@@ -64,6 +72,9 @@ func Heavy() time.Duration { return roll(heavyBase, heavyJitter) }
 
 // Light 轻查询档账号间延迟。
 func Light() time.Duration { return roll(lightBase, lightJitter) }
+
+// Quick 凭证续期档账号间延迟（秒级）。
+func Quick() time.Duration { return roll(quickBase, quickJitter) }
 
 // FireJitter 定时任务触发抖动：返回 0..fireJitterMax 的随机延迟，调用方应在
 // 定时槽到点后先睡此时长再执行批量动作。factor<=0 时返回 0（测试不吃抖动）。

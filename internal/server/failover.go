@@ -90,6 +90,11 @@ func (h *Handler) channelByName(name string) channelChat {
 			return nil
 		}
 		return h.cfg.Comate
+	case "aiwork":
+		if h.cfg.AiWork == nil {
+			return nil
+		}
+		return h.cfg.AiWork
 	case "codearts":
 		if h.cfg.CodeArts == nil {
 			return nil
@@ -185,7 +190,7 @@ func (h *Handler) failoverExcluded(name string) bool {
 // failoverOrder 渠道转移顺序（渠道表的稳定次序；用于无模型组时的退化路径）。
 // cn/global 走主链路，不在此列——主链路轮转在 chatCompletions 内部，无法作为
 // 一个「渠道网关」被调用。
-var failoverOrder = []string{"trae", "qodercn", "qoder", "qwenwork", "codearts", "officeace", "doubao", "autoclaw", "loomy", "comate"}
+var failoverOrder = []string{"trae", "qodercn", "qoder", "aiwork", "qwenwork", "codearts", "officeace", "doubao", "autoclaw", "loomy", "comate"}
 
 // failoverCandidates 生成本次请求的转移候选（已按优先级排序、已过滤不可用渠道）。
 //

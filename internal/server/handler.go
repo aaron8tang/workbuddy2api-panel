@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/linguo2625469/workbuddy2api-panel/internal/aiwork"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/apichan"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/autoclaw"
@@ -124,6 +125,10 @@ type Config struct {
 	// AutoClaw 智谱 autoglm 渠道门面（可选；nil = 渠道关闭）。
 	// 语义同 Trae："autoclaw:" 前缀模型名分发到对应子系统。
 	AutoClaw *autoclaw.Gateway
+
+	// AiWork 渠道门面（可选；nil = 渠道关闭）。"aiwork:" 前缀模型名分发到
+	// AiWork（aiwork-api.dtagi.cn OpenAI 兼容，Bearer sk 认证）。
+	AiWork *aiwork.Gateway
 
 	// APIChan 用户自添加的通用 OpenAI 兼容第三方渠道注册表（可选；nil = 渠道关闭）。
 	// "api:" 前缀模型名分发到 apichan（多渠道失败轮换 + 冷却，见 internal/apichan）。
@@ -355,6 +360,7 @@ func (h *Handler) healthz(w http.ResponseWriter, r *http.Request) {
 		"officeace": h.cfg.OfficeAce != nil && h.cfg.OfficeAce.Servable(),
 		"doubao":    h.cfg.Doubao != nil && h.cfg.Doubao.Servable(),
 		"autoclaw":  h.cfg.AutoClaw != nil && h.cfg.AutoClaw.Servable(),
+		"aiwork":    h.cfg.AiWork != nil && h.cfg.AiWork.Servable(),
 		"api":       h.cfg.APIChan != nil && h.cfg.APIChan.Servable(),
 	}
 	// 恒无鉴权（负载均衡/编排探活只需 2xx/503 语义），身份靠 service 字段 + X-Service 头双保险。
@@ -701,6 +707,10 @@ func (h *Handler) modelList() []map[string]any {
 	// AutoClaw 渠道名单：同 trae 口径（nil 或无账号不追加，零回归）。
 	if h.cfg.AutoClaw != nil && h.cfg.AutoClaw.HasAccounts() {
 		out = append(out, h.cfg.AutoClaw.ModelEntries()...)
+	}
+	// AiWork 渠道名单：同 trae 口径（nil 或无账号不追加，零回归）。
+	if h.cfg.AiWork != nil && h.cfg.AiWork.HasAccounts() {
+		out = append(out, h.cfg.AiWork.ModelEntries()...)
 	}
 	// API 渠道名单（用户自添加的 OpenAI 兼容第三方）：有启用渠道即列出
 	//（多渠道同模型去重为一条 api:<model>）。
@@ -1069,6 +1079,11 @@ func (h *Handler) cosyChannel(realm string) (cosyChannelChat, string) {
 			return nil, "comate"
 		}
 		return h.cfg.Comate, "comate"
+	case "aiwork":
+		if h.cfg.AiWork == nil {
+			return nil, "aiwork"
+		}
+		return h.cfg.AiWork, "aiwork"
 	}
 	return nil, ""
 }
@@ -1114,7 +1129,7 @@ func (h *Handler) groupDefaultModel(g *modelgroup.Group) (string, string) {
 		// COSY 协议族条目：同 trae 口径——渠道关闭或无可服务账号时跳过
 		//（cosy 池无主池的模型级冷却语义，不查 ModelBlocked）。
 		switch realm {
-		case "qoder", "qodercn", "qwenwork", "loomy", "comate":
+		case "qoder", "qodercn", "qwenwork", "loomy", "comate", "aiwork":
 			gw, _ := h.cosyChannel(realm)
 			if gw == nil {
 				continue
@@ -1137,6 +1152,10 @@ func (h *Handler) groupDefaultModel(g *modelgroup.Group) (string, string) {
 					continue
 				}
 			case *comate.Gateway:
+				if !ch.Servable() {
+					continue
+				}
+			case *aiwork.Gateway:
 				if !ch.Servable() {
 					continue
 				}
@@ -1445,7 +1464,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request, groupN
 			st.status = obs.status
 		}
 		return
-	} else if realm == "qoder" || realm == "qodercn" || realm == "qwenwork" || realm == "loomy" || realm == "comate" {
+	} else if realm == "qoder" || realm == "qodercn" || realm == "qwenwork" || realm == "loomy" || realm == "comate" || realm == "aiwork" {
 		st.status = http.StatusNotFound
 		st.outcome = reqlog.OutcomeHTTPError
 		writeOpenAIError(w, http.StatusNotFound, "unknown_model",

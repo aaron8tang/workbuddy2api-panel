@@ -573,6 +573,7 @@ func (g *Gateway) LoginCancelHandler(w http.ResponseWriter, r *http.Request) {
 
 // admitCred 凭证入渠三连：补昵称 → 落盘 → 入池（import 与 login 共用收尾）。
 func (g *Gateway) admitCred(w http.ResponseWriter, cr *Cred, via string) {
+	cr.attachAuthDir(g.cfg.AuthDir)
 	if g.cfg.AuthDir != "" {
 		if err := cr.Save(g.cfg.AuthDir); err != nil {
 			writeOpenAIError(w, http.StatusInternalServerError, "save_failed", err.Error())
@@ -927,6 +928,64 @@ func (g *Gateway) checkinAccount(st cosy.Status) CheckinResult {
 		}
 	}
 	return res
+}
+
+// KeepaliveAll 巡检全部账号的设备凭证：EnsureDT 只在 dt 剩余不足 2h 时才真正
+// 打 deviceToken/refresh，健康账号（dt ~30d）是纯内存判断、零请求。
+// 与签到共用闸门，避免两条批量路径同时扇出。
+func (g *Gateway) KeepaliveAll() []string {
+	ok, note := g.checkin.TryAcquire(batchgate.Hold{Name: "凭证保活", Checkin: false})
+	if !ok {
+		log.Printf("[qodercn] keepalive: 本次触发跳过（闸门互斥），%s", note)
+		return nil
+	}
+	defer g.checkin.Release()
+	var out []string
+	for _, st := range g.cfg.Pool.List() {
+		acct := g.cfg.Pool.Get(st.UID)
+		if acct == nil {
+			continue
+		}
+		cr, _ := acct.Data.(*Cred)
+		if cr == nil {
+			continue
+		}
+		// 续期成功时 Cred 内部已自行落盘并记日志（persistRotated），此处不再
+		// 读 cr.DT 比较（该字段只在 EnsureDT 内部加锁读写，避免与请求路径并发）。
+		if err := cr.EnsureDT(g.cfg.Upstream.Base); err != nil {
+			out = append(out, st.UID+": 续期失败 "+err.Error())
+			log.Printf("[qodercn] keepalive %s 续期失败: %v", st.UID, err)
+		}
+	}
+	return out
+}
+
+// KeepaliveLogLines scheduler 渠道保活钩子入口。
+func (g *Gateway) KeepaliveLogLines() []string { return g.KeepaliveAll() }
+
+// credentialWatchEvery 凭证巡检间隔：dt 寿命约 30d（判据 2h 余量），每 20min
+// 检查一次；健康账号 EnsureDT 零上游请求。
+const credentialWatchEvery = 20 * time.Minute
+
+// StartCredentialWatch 独立凭证巡检循环。每日保活只有一个时点（默认 22:00），
+// 进程重启跨过该时点、或闸门被其他批量任务长占，都会让当天保活整体丢失；
+// drt 一次性轮换且寿命有限，漏一天就可能判死。这里按分钟级兜底。
+func (g *Gateway) StartCredentialWatch(stop <-chan struct{}) {
+	go func() {
+		timer := time.NewTimer(credentialWatchEvery + stagger.FireJitter())
+		defer timer.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-timer.C:
+				for _, line := range g.KeepaliveAll() {
+					log.Printf("[qodercn] 凭证巡检 %s", line)
+				}
+				timer.Reset(credentialWatchEvery + stagger.FireJitter())
+			}
+		}
+	}()
 }
 
 // CheckinOneHandler POST /panel/api/qodercn/accounts/{uid}/checkin：单账号立即签到。

@@ -83,3 +83,44 @@ func TestClaimRewardNotCompleted(t *testing.T) {
 		t.Fatal("want error for not-completed task")
 	}
 }
+
+// TestCreateSkillShareChannel 技能分享通道：路径/头/body 形状 + 响应解析。
+// 上游校验 asset_id 真实性，故 body 必须带 asset_kind=skill、ways=["link"]、
+// asset_ref 为 JSON 字符串（非对象）。
+func TestCreateSkillShareChannel(t *testing.T) {
+	var gotPath, gotAuth, gotUID string
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		gotUID = r.Header.Get("X-User-Id")
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		w.Write([]byte(`{"code":0,"msg":"OK","data":{"channel_id":"583412","share_code":"sc1",` +
+			`"ways":[{"resource_ref":"https://www.workbuddy.cn/share/asset?shareCode=sc1"}]}}`))
+	}))
+	defer srv.Close()
+
+	c := &Client{HTTP: srv.Client(), OpenBaseCN: srv.URL}
+	sh, err := c.CreateSkillShareChannel(&auth.Auth{AccessToken: "at", UID: "u1"}, "skill_2097350077599879168", "market")
+	if err != nil {
+		t.Fatalf("create channel: %v", err)
+	}
+	if gotPath != skillShareChannelPath {
+		t.Errorf("path=%q want %q", gotPath, skillShareChannelPath)
+	}
+	if gotAuth != "Bearer at" || gotUID != "u1" {
+		t.Errorf("auth=%q uid=%q", gotAuth, gotUID)
+	}
+	if gotBody["asset_kind"] != "skill" || gotBody["asset_source"] != "market" {
+		t.Errorf("body=%v", gotBody)
+	}
+	if ref, _ := gotBody["asset_ref"].(string); !strings.Contains(ref, "skill_2097350077599879168") {
+		t.Errorf("asset_ref 应为 JSON 字符串且含 asset_id，got %v", gotBody["asset_ref"])
+	}
+	if sh.ChannelID != "583412" {
+		t.Errorf("channelID=%q want 583412", sh.ChannelID)
+	}
+	if sh.ShareURL == "" {
+		t.Error("shareURL 应取 ways[0].resource_ref")
+	}
+}

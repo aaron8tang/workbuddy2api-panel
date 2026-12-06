@@ -120,6 +120,79 @@ func (c *Credential) ExpiresAtMs() (int64, bool) {
 	return 0, false
 }
 
+// refreshTokenClaims 解 refresh token（JWT）的 iat/exp（Unix 秒）。上游偶尔会
+// 签发寿命极短的 refresh token（实测 13 分钟），这种凭据只靠「每日签到顺带
+// 续期」会在下一次保活前静默过期（STS5.1806 refresh code has expired）。
+func (c *Credential) refreshTokenClaims() (iat, exp int64, ok bool) {
+	parts := strings.Split(strings.TrimSpace(c.RefreshToken), ".")
+	if len(parts) < 2 {
+		return 0, 0, false
+	}
+	claims, err := decodeB64JSON(parts[1])
+	if err != nil {
+		return 0, 0, false
+	}
+	expF, hasExp := claims["exp"].(float64)
+	if !hasExp || expF <= 0 {
+		return 0, 0, false
+	}
+	iatF, _ := claims["iat"].(float64)
+	return int64(iatF), int64(expF), true
+}
+
+// RefreshTokenExpiry refresh token 的到期时间；解析失败返回 false。
+func (c *Credential) RefreshTokenExpiry() (time.Time, bool) {
+	_, exp, ok := c.refreshTokenClaims()
+	if !ok {
+		return time.Time{}, false
+	}
+	return time.Unix(exp, 0), true
+}
+
+// RefreshTokenExpiring refresh token 剩余寿命不足 lead 即视为需要换新。
+// lead 会按 token 自身寿命收窄：上游风控降级时只签发十几分钟的 RT，若仍按固定
+// 20 分钟提前量判，短寿命账号就会「每轮巡检都续」。这里取
+//
+//	min(lead, max(寿命/3, 2×keepaliveEvery))
+//
+// —— 寿命 13 分钟时约 10 分钟，配合 5 分钟轮询一定能在到期前抓到；寿命 7 天
+// 时仍是 20 分钟（正常账号一天一次）。
+func (c *Credential) RefreshTokenExpiring(lead time.Duration, now time.Time) bool {
+	iat, exp, ok := c.refreshTokenClaims()
+	if !ok {
+		return false
+	}
+	if iat > 0 && exp > iat {
+		life := time.Duration(exp-iat) * time.Second
+		if p := life / 3; p > 2*keepaliveEvery {
+			if p < lead {
+				lead = p
+			}
+		} else {
+			lead = 2 * keepaliveEvery
+		}
+	}
+	return time.Unix(exp, 0).Sub(now) < lead
+}
+
+// NeedsRelogin 该凭据是否已无法靠续期自愈、只能重新走 Web 登录授权。
+//
+// 两种终态：
+//  1. 缺 refresh token 或 OAuth 上下文（CanRefresh 为 false）——本就没法续；
+//  2. refresh token 已过期（exp 早于 now）——上游返回 STS5.1806 refresh code
+//     has expired，任何保活都刷不回来。
+//
+// 只用于面板展示（不参与选号/续期判定），避免在面板上把死号显示成「可用」。
+func (c *Credential) NeedsRelogin(now time.Time) (bool, string) {
+	if !c.CanRefresh() {
+		return true, "缺少 refresh token 或 OAuth 上下文"
+	}
+	if exp, ok := c.RefreshTokenExpiry(); ok && !exp.After(now) {
+		return true, "refresh token 已过期（上游拒绝续期，需重新登录）"
+	}
+	return false, ""
+}
+
 // NeedsRefresh STS 临期判定：无 token / 无到期时间不刷；解析不出来当作要刷
 //（坏时间戳绝不能被当成新鲜）。
 func (c *Credential) NeedsRefresh(lead time.Duration, now time.Time) bool {
